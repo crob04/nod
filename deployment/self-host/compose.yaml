@@ -2,7 +2,7 @@ name: nod-server
 
 services:
   server:
-    image: registry.gitlab.crmediaserver.com/crob04/coolify-runtime-images/nod-server@sha256:1a174fc40f045642c1057dbb3104889ed9933ae2cb4cd4b38641a17d41f7b9c8
+    image: registry.gitlab.crmediaserver.com/crob04/coolify-runtime-images/nod-server@sha256:ac02ab1916146d23a655667d29acc30f27c0099b88e9245e68b2a768c89ac5b0
     restart: unless-stopped
     init: true
     environment:
@@ -15,6 +15,10 @@ services:
       NOD_ANALYTICS_ENABLED: ${NOD_ANALYTICS_ENABLED:-false}
       NOD_CANVA_CLIENT_ID: ${NOD_CANVA_CLIENT_ID:-}
       NOD_CANVA_CLIENT_SECRET: ${NOD_CANVA_CLIENT_SECRET:-}
+      NOD_CODEX_ORIGIN: ${NOD_CODEX_ORIGIN:-}
+      NOD_CODEX_TOKEN: ${NOD_CODEX_TOKEN:-}
+      NOD_AGENT_OPS_ORIGIN: ${NOD_AGENT_OPS_ORIGIN:-}
+      NOD_AGENT_OPS_TOKEN: ${NOD_AGENT_OPS_TOKEN:-}
       NOD_AUTH_TOKEN: ${NOD_AUTH_TOKEN:?Set NOD_AUTH_TOKEN in Coolify}
       NOD_VAULT_KEY: ${NOD_VAULT_KEY:?Set NOD_VAULT_KEY in Coolify}
       DATABASE_URL: postgresql://nod:${NOD_POSTGRES_PASSWORD:?Set NOD_POSTGRES_PASSWORD in Coolify}@postgres:5432/nod
