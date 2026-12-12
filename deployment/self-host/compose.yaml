@@ -2,7 +2,7 @@ name: nod-server
 
 services:
   server:
-    image: registry.gitlab.crmediaserver.com/crob04/coolify-runtime-images/nod-server@sha256:0658e64beb0303540c956747ae8405c96eb849236b82144ebdc863da3a0b2661
+    image: registry.gitlab.crmediaserver.com/crob04/coolify-runtime-images/nod-server@sha256:1a174fc40f045642c1057dbb3104889ed9933ae2cb4cd4b38641a17d41f7b9c8
     restart: unless-stopped
     init: true
     environment:
@@ -136,7 +136,7 @@ services:
       retries: 30
 
   workspace:
-    image: registry.gitlab.crmediaserver.com/crob04/coolify-runtime-images/nod-workspace@sha256:aa71836010d2ff93d1057bae319f46bb5d301a1dc8ed3ad1a78bfb4b55f4e5da
+    image: registry.gitlab.crmediaserver.com/crob04/coolify-runtime-images/nod-workspace@sha256:9670b00eb08e75862bd1e9086d9f136839c5995c7d33762ef240dfa35e549482
     container_name: nod-workspace-nod-server
     restart: unless-stopped
     init: true
@@ -160,7 +160,7 @@ services:
       retries: 3
 
   workspace-network:
-    image: registry.gitlab.crmediaserver.com/crob04/coolify-runtime-images/nod-workspace@sha256:aa71836010d2ff93d1057bae319f46bb5d301a1dc8ed3ad1a78bfb4b55f4e5da
+    image: registry.gitlab.crmediaserver.com/crob04/coolify-runtime-images/nod-workspace@sha256:9670b00eb08e75862bd1e9086d9f136839c5995c7d33762ef240dfa35e549482
     dns: [1.1.1.1, 8.8.8.8]
     user: root
     restart: unless-stopped
