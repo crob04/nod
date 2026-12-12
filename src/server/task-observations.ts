@@ -4,7 +4,7 @@ import { z } from 'zod';
 import type { ObservationProvider, ObservationSource } from '../ports/proactivity.ts';
 
 export function createTaskObservations(
-  pool: Pool,
+  pool: Pool | PoolClient,
   ownerId: string,
   redact: (value: unknown) => unknown,
 ): ObservationProvider & { sources(client?: PoolClient): Promise<ObservationSource[]> } {

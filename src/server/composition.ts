@@ -1,3 +1,4 @@
+import { coordinate, coordinationInput, initializeCoordination } from './coordination.ts';
 import { withCanvaOAuth } from '../providers/discovered/canva.ts';
 import { transaction } from './transaction.ts';
 import { mkdir } from 'node:fs/promises';
@@ -1183,6 +1184,8 @@ async function initializeApplication(
       : {}),
   });
   await tasks.initialize();
+  await initializeCoordination(pool);
+  const workSource = createTaskObservations(pool, ownerId, createRedactor(secrets));
   async function describeModelChoice(input: Record<string, unknown>) {
     const models = adapters.models;
     if (!models) return undefined;
@@ -1576,6 +1579,19 @@ async function initializeApplication(
       const turnLock = provenance.signal
         ? { turnId: provenance.turnId, signal: provenance.signal }
         : provenance.turnId;
+      if (action === 'NOD_coordination') {
+        const result = await withTurnLock(turnLock, (client) =>
+          coordinate(
+            client,
+            ownerId,
+            coordinationInput.parse(args),
+            createTaskObservations(client, ownerId, createRedactor(secrets)),
+            provenance.signal ?? AbortSignal.timeout(10000),
+          ),
+        );
+        await ledger.action(provenance.turnId, action, provenance.basis ?? { kind: 'approved' });
+        return untrustedBlock('coordination', JSON.stringify(result));
+      }
       const scheduleWrite = [
         'NOD_schedule_pause',
         'NOD_schedule_cancel',
@@ -1936,7 +1952,8 @@ async function initializeApplication(
         isComputerAction(action)
       )
         return;
-      if (action === 'NOD_limits_update') limitsInput.parse(args);
+      if (action === 'NOD_coordination') coordinationInput.parse(args);
+      else if (action === 'NOD_limits_update') limitsInput.parse(args);
       else if (action.startsWith('NOD_')) {
         if (
           ['NOD_schedule_update', 'NOD_schedule_pause', 'NOD_schedule_cancel'].includes(action) &&
@@ -2290,7 +2307,7 @@ async function initializeApplication(
           integrations.readActivity({ connectionId, ...input }, signal),
         ...appReads,
       }),
-      createTaskObservations(pool, ownerId, createRedactor(secrets)),
+      workSource,
       ...(adapters.observations ?? []),
     ],
     { secrets, check: mailCheck, analytics: captureAnalytics },
@@ -2713,6 +2730,18 @@ async function initializeApplication(
       speech,
       audioReplies: async () => (await speechPreferences.get()).speechReply,
       manage: async (turn, action, args, { admit, signal, ...provenance }) => {
+        if (action === 'coordination') {
+          const input = coordinationInput.parse(args);
+          const verdict = await trust.check(turn, 'NOD_coordination', input, signal);
+          return approvals.request(turn, 'NOD_coordination', input, {
+            ...provenance,
+            signal,
+            allowed: !verdict.confirm,
+            ...(verdict.confirm ? {} : { basis: verdict.basis }),
+            admit,
+            details: verdict.confirm ? { reason: verdict.reason } : {},
+          });
+        }
         if (action === 'prepared_list')
           return untrustedBlock('prepared work', JSON.stringify(await proactivity.prepared(args)));
         if (action === 'prepared_update') {

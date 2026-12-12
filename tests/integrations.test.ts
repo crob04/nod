@@ -16358,3 +16358,56 @@ test(
     assert.equal(requests.length, 2);
   },
 );
+
+test(
+  'Coordination suppresses repeat decisions and expires focus without creating work',
+  { skip: !process.env.TEST_DATABASE_URL },
+  async (t) => {
+    const db = await hostedDatabase();
+    const { initializeCoordination, coordinate, coordinationInput } =
+      await import('../src/server/coordination.ts');
+    await initializeCoordination(db.pool);
+    const client = await db.pool.connect();
+    t.after(async () => {
+      client.release();
+      await db.close();
+    });
+    await client.query(
+      'CREATE TABLE IF NOT EXISTS daypilot_receipts(owner_id text,kind text,receipt jsonb,created_at timestamptz)',
+    );
+    const run = (args: unknown, owner = 'one', hour = 10) =>
+      coordinate(
+        client,
+        owner,
+        coordinationInput.parse(args),
+        { id: 'work', sources: async () => [], read: async () => ({ records: [] }) },
+        AbortSignal.timeout(3000),
+        new Date(Date.UTC(2026, 11, 1, hour)),
+      );
+    const conflict = {
+      kind: 'challenge',
+      workRef: 'proposal',
+      deadline: '2026-12-01T17:00:00Z',
+      displaced: 'Review',
+      alternative: 'Defer',
+      minutes: null,
+    };
+    assert.deepEqual((await run({ kind: 'today' })).alert, false);
+    assert.equal((await run(conflict)).ask, true);
+    assert.equal((await run(conflict)).ask, false);
+    await run({
+      kind: 'decision',
+      workRef: 'proposal',
+      deadline: conflict.deadline,
+      choice: 'keep',
+    });
+    assert.deepEqual(await run(conflict), { ask: false, choice: 'keep' });
+    assert.equal((await run({ ...conflict, deadline: '2026-12-01T18:00:00Z' })).ask, true);
+    await run({ kind: 'decline' });
+    assert.deepEqual(await run({ kind: 'check_in' }), { ask: false });
+    assert.deepEqual(await run({ kind: 'check_in' }, 'two'), { ask: true });
+    await run({ kind: 'focus', activity: 'Review', until: '2026-12-01T15:00:00Z' });
+    assert.ok((await run({ kind: 'today' })).focus);
+    assert.equal((await run({ kind: 'today' }, 'one', 16)).focus, null);
+  },
+);

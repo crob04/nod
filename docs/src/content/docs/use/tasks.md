@@ -175,3 +175,11 @@ To change a task, tell Nod in [chat](/use/chat/).
 Ask “What’s still waiting?” to check the saved steps, recent files and DayPilot submissions. Nod can use the last 12 task attachment references and 12 submission receipts when it reopens the task. These show what happened earlier. A current status still needs a fresh check.
 
 If a design was saved but its PDF export failed, ask “Finish the export from the saved design.” Nod should check the saved revision and skip completed edits. A proposal that needs your decision stays in DayPilot. If a task ID is missing, the proposed time stays a draft.
+
+## Review your priorities
+
+Ask “What needs me today?”, “What are my agents doing?” or “How did the week go?” in chat. Nod uses saved work and identifies gaps when DayPilot is offline. [Today](https://daypilot-cr.vercel.app/today) holds your decisions. A reported outcome still needs evidence before Nod can call it verified.
+
+Nod can point out what a new idea would displace. Keep the plan, defer the idea or choose a swap. The same deadline won't trigger the same challenge again. A choice alone doesn't move a calendar entry.
+
+You can decline a work check-in or tell Nod to stop asking. If you say you're reviewing a proposal until 3, Nod can use that context until then without logging time or starting a task.
