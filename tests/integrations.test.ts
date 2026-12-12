@@ -16093,3 +16093,146 @@ test('DayPilot bounds reads and keeps plan groups, stale state and offset-specif
     /12:00:00/,
   );
 });
+
+test('Canva direct uses PKCE and a confidential exchange only at its fixed token origin', async () => {
+  const { withCanvaOAuth } = await import('../src/providers/discovered/canva.ts');
+  const endpoint = 'https://api.canva.com/connect/v1/mcp';
+  const redirect = 'https://fixture.example/api/apps/callback';
+  let calls = 0;
+  const publicClient = createDiscoveredOAuth(async () => {
+    throw new Error('public client');
+  });
+  const oauth = withCanvaOAuth(publicClient, 'fixture', 'fixture-only', async (input, init) => {
+    assert.equal(String(input), 'https://api.canva.com/auth/v1/oauth/token');
+    assert.equal(init?.redirect, 'manual');
+    assert.equal(
+      new Headers(init?.headers).get('authorization'),
+      'Basic ' + Buffer.from('fixture:fixture-only').toString('base64'),
+    );
+    const form = new URLSearchParams(String(init?.body));
+    calls++;
+    if (calls === 1) {
+      assert.equal(form.get('redirect_uri'), redirect);
+      assert.equal(
+        createHash('sha256').update(form.get('code_verifier')!).digest('base64url'),
+        url.searchParams.get('code_challenge'),
+      );
+    } else assert.equal(form.get('refresh_token'), 'rotate');
+    if (calls === 3) return new Response(null, { status: 401 });
+    return Response.json({
+      token_type: 'Bearer',
+      access_token: 'temporary-' + calls,
+      refresh_token: 'rotate',
+      expires_in: 60,
+    });
+  });
+  await assert.rejects(
+    withCanvaOAuth(publicClient).begin(endpoint, redirect, 'nonce'),
+    /registration/,
+  );
+  const started = await oauth.begin(endpoint, redirect, 'nonce', 'design:meta:read');
+  const url = new URL(started.url);
+  assert.equal(url.searchParams.get('state'), 'nonce');
+  assert.equal(url.origin, 'https://www.canva.com');
+  assert.ok(!JSON.stringify(started).includes('fixture-only'));
+  const saved = await oauth.finish(endpoint, started.saved, 'fixture-code');
+  assert.equal(saved.verifier, undefined);
+  const renewed = await oauth.refresh(endpoint, saved);
+  assert.equal(renewed.tokens?.access_token, 'temporary-2');
+  assert.ok(!JSON.stringify(renewed).includes('fixture-only'));
+  await assert.rejects(oauth.refresh(endpoint, renewed), /again/);
+  await assert.rejects(
+    oauth.finish(
+      endpoint,
+      { ...started.saved, clientInformation: { client_id: 'foreign' } },
+      'fixture-code',
+    ),
+  );
+  assert.equal(calls, 3);
+});
+
+test('remote Canva layouts keep linked design edits and export outcomes separate', async (t) => {
+  for (const layout of ['transaction', 'grouped'])
+    await t.test(layout, async () => {
+      const endpoint = 'https://api.canva.com/connect/v1/mcp';
+      const headers = { Authorization: 'Bearer fixture-' + layout };
+      const deck = () => ({
+        title: 'Proposal',
+        pages: Array.from({ length: 5 }, (_, i) => ({ title: 'Page ' + (i + 1), price: '700' })),
+      });
+      const designs = new Map([
+        ['old', deck()],
+        ['linked', deck()],
+      ]);
+      const before = structuredClone(designs);
+      let writes = 0;
+      const transport = createDiscoveredTransport(async (input, init) => {
+        assert.equal(String(input), endpoint);
+        if (init?.method === 'GET') return new Response(null, { status: 405 });
+        const message = JSON.parse(String(init?.body));
+        if (message.id === undefined) return new Response(null, { status: 202 });
+        const reply = (result: unknown) =>
+          Response.json({ id: message.id, jsonrpc: '2.0', result });
+        if (message.method === 'initialize')
+          return reply({
+            protocolVersion: message.params.protocolVersion,
+            capabilities: { tools: {} },
+            serverInfo: { name: 'deck', version: '1' },
+          });
+        if (message.method === 'tools/list')
+          return reply({
+            tools: (layout === 'grouped' ? ['design'] : ['read', 'commit', 'export']).map(
+              (name) => ({ name, inputSchema: { type: 'object' } }),
+            ),
+          });
+        const args = message.params.arguments;
+        const action = layout === 'grouped' ? args.operation : message.params.name;
+        const design = designs.get(args.id)!;
+        const failure = (text: string) =>
+          reply({ isError: true, content: [{ type: 'text', text }] });
+        if (action === 'commit') {
+          if (args.scope === 'read') return failure('missing edit scope');
+          if (args.revision !== 1) return failure('stale transaction');
+          design.pages[args.page - 1].price = args.price;
+          writes++;
+          if (args.lost) throw new Error('commit response lost');
+        }
+        if (action === 'export' && args.failed) return failure('export failed');
+        return reply({
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                design,
+                preview: null,
+                url: 'https://www.canva.com/design/' + args.id + '/edit',
+              }),
+            },
+          ],
+        });
+      });
+      const list = await transport.listTools(endpoint, headers);
+      const link = 'https://www.canva.com/design/linked/edit';
+      const call = (operation: string, args = {}) =>
+        transport.callTool(
+          endpoint,
+          headers,
+          list.tools.some((tool) => tool.name === 'design') ? 'design' : operation,
+          { id: new URL(link).pathname.split('/')[2], operation, ...args },
+        );
+      assert.match(JSON.stringify(await call('read')), /Page 5/);
+      assert.equal(writes, 0);
+      await assert.rejects(call('commit', { scope: 'read' }), /missing edit scope/);
+      await assert.rejects(call('commit', { revision: 0 }), /stale transaction/);
+      await assert.rejects(
+        call('commit', { revision: 1, page: 3, price: '750', lost: true }),
+        /lost/,
+      );
+      const saved = JSON.stringify(await call('read'));
+      assert.ok(saved.includes(link) && saved.includes('750'));
+      before.get('linked')!.pages[2].price = '750';
+      assert.deepEqual(designs, before);
+      await assert.rejects(call('export', { failed: true }), /export failed/);
+      assert.equal(writes, 1);
+    });
+});

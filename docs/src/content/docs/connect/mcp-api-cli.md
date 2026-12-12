@@ -105,3 +105,9 @@ The [checker](/trust/approvals/) sees each call's arguments as Nod sends them: t
 - [Approvals and the trust check](/trust/approvals/)
 - [Vault and saved logins](/trust/vault/)
 - [Sandbox and browser](/how-it-works/sandbox-and-browser/)
+
+## Canva MCP (direct)
+
+The managed Canva account stays available separately. Choose **Canva MCP (direct)** for a design you want to access through Canva’s own server. If setup reports missing registration, the server operator needs an approved [Canva MCP app](https://www.canva.dev/docs/apps/mcp/access/) with the public Nod origin followed by `/api/apps/callback` registered as its redirect. Configure `NOD_CANVA_CLIENT_ID` and `NOD_CANVA_CLIENT_SECRET` on the server only. Sign in individually through Apps.
+
+Give Nod the editable design link and page number. Ask for a review first or specify exactly what to change. Available edits, previews and exports depend on your account and the live tool list. If a save is uncertain, check the design first. When only an export failed, ask to resume the export from the saved design.

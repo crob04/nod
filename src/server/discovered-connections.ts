@@ -1180,6 +1180,22 @@ export async function createDiscoveredConnections(
     string,
     { at: number; value: Promise<DiscoveredCatalog>; ready?: DiscoveredCatalog }
   >();
+  function listingFailure(row: AccountRow, path: AccessPath, cause: unknown) {
+    const cached = catalogs.get(JSON.stringify([row.id, row.account_id, path]));
+    const reason =
+      row.reconnect_required ||
+      cause instanceof DiscoveredSignInRequired ||
+      Object(cause).upstreamStatus === 401
+        ? 'reconnect required'
+        : Object(cause).name === 'TimeoutError'
+          ? 'timeout'
+          : 'tool listing failed';
+    return {
+      unavailable: true,
+      reason,
+      ...(cached?.ready ? { lastChecked: new Date(cached.at).toISOString() } : {}),
+    };
+  }
   async function catalog(
     row: AccountRow,
     path: Extract<AccessPath, { kind: 'mcp' }>,
@@ -1187,6 +1203,7 @@ export async function createDiscoveredConnections(
     allowStale = false,
   ): Promise<DiscoveredCatalog> {
     signal?.throwIfAborted();
+    if (row.reconnect_required) throw new DiscoveredSignInRequired();
     const key = JSON.stringify([row.id, row.account_id, path]);
     const cached = catalogs.get(key);
     if (cached && Date.now() - cached.at < catalogMs)
@@ -1509,9 +1526,14 @@ export async function createDiscoveredConnections(
                   inputSchema: tool.inputSchema,
                 })),
               };
-            } catch {
+            } catch (cause) {
               signal?.throwIfAborted();
-              return { id: path.id, kind: path.kind, endpoint: path.endpoint, unavailable: true };
+              return {
+                id: path.id,
+                kind: path.kind,
+                endpoint: path.endpoint,
+                ...listingFailure(row, path, cause),
+              };
             }
           }),
         );
@@ -1531,7 +1553,7 @@ export async function createDiscoveredConnections(
   async function servers(): Promise<ConnectedMcpServer[]> {
     const rows = (
       await pool.query<AccountRow>(
-        'SELECT * FROM discovered_connections WHERE owner_id=$1 AND NOT reconnect_required ORDER BY created_at',
+        "SELECT * FROM discovered_connections WHERE owner_id=$1 AND (NOT reconnect_required OR service='canva-mcp') ORDER BY created_at",
         [owner],
       )
     ).rows;
@@ -1540,7 +1562,7 @@ export async function createDiscoveredConnections(
         row.paths.flatMap((path) =>
           path.kind === 'mcp'
             ? [
-                catalog(row, path, AbortSignal.timeout(20_000), true).then(
+                catalog(row, path, AbortSignal.timeout(20_000), row.service !== 'canva-mcp').then(
                   ({ tools, instructions }): ConnectedMcpServer => ({
                     connectionId: row.id,
                     pathId: path.id,
@@ -1550,7 +1572,18 @@ export async function createDiscoveredConnections(
                     ...(instructions ? { instructions } : {}),
                     tools,
                   }),
-                  () => undefined,
+                  (cause: unknown) =>
+                    row.service === 'canva-mcp'
+                      ? {
+                          connectionId: row.id,
+                          pathId: path.id,
+                          service: row.service,
+                          name: row.name,
+                          accountName: row.account_name,
+                          tools: [],
+                          instructions: JSON.stringify(listingFailure(row, path, cause)),
+                        }
+                      : undefined,
                 ),
               ]
             : [],

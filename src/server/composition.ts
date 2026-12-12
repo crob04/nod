@@ -1,3 +1,4 @@
+import { withCanvaOAuth } from '../providers/discovered/canva.ts';
 import { transaction } from './transaction.ts';
 import { mkdir } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
@@ -1278,7 +1279,11 @@ async function initializeApplication(
     baseUrl: publicOrigin,
     grantVault,
     transport: createDiscoveredTransport(),
-    oauth: createDiscoveredOAuth(),
+    oauth: withCanvaOAuth(
+      createDiscoveredOAuth(),
+      process.env.NOD_CANVA_CLIENT_ID,
+      process.env.NOD_CANVA_CLIENT_SECRET,
+    ),
     local: (origin) => {
       const check = ownerAddress(origin);
       const signIn = ownerAddress(origin, publicHttps);

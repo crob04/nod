@@ -1,0 +1,27 @@
+{
+  "$schema": "https://nod.n8n.io/docs/schemas/apps/v1/contract.schema.json",
+  "source": "https://www.canva.dev/docs/apps/mcp/tools/",
+  "tool": {
+    "name": "get-design",
+    "description": "Read one design by its ID.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "design_id": {
+          "type": "string"
+        }
+      },
+      "required": ["design_id"]
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  "input": {
+    "design_id": "synthetic-deck"
+  },
+  "output": {
+    "id": "synthetic-deck",
+    "title": "Sample deck"
+  }
+}

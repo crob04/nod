@@ -1,0 +1,17 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "canva-mcp",
+  "version": "1.0.0",
+  "description": "Inspect and revise designs through Canva\u2019s direct MCP connection.",
+  "homepage": "https://www.canva.com",
+  "license": "Apache-2.0",
+  "extensions": {
+    "io.n8n.nod": {
+      "app": "./io.n8n.nod/app.json"
+    }
+  },
+  "author": {
+    "name": "Robinson Consulting",
+    "url": "https://github.com/crob04/nod"
+  }
+}

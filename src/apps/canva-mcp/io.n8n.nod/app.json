@@ -1,0 +1,14 @@
+{
+  "$schema": "https://nod.n8n.io/docs/schemas/apps/v1/app.schema.json",
+  "displayName": "Canva MCP (direct)",
+  "categories": ["Productivity"],
+  "connection": {
+    "type": "mcp",
+    "server": "canva-mcp",
+    "authentication": ["oauth2"],
+    "scopes": ["design:meta:read", "design:content:read", "design:content:write"]
+  },
+  "prompts": ["Review the layout of this linked deck.", "Change only the headline on slide three."],
+  "requirements": ["A registered Canva MCP client on the Nod server and individual Canva sign-in."],
+  "limitations": ["Only the tools and designs available to the connected account can be used."]
+}
