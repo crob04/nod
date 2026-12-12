@@ -1,4 +1,10 @@
-import { submitDayPilot, dayPilotAccess, dayPilotRequest, dayPilotToday } from './daypilot.ts';
+import {
+  dayPilotBriefing,
+  submitDayPilot,
+  dayPilotAccess,
+  dayPilotRequest,
+  dayPilotToday,
+} from './daypilot.ts';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { bundledApps, appAccessPath, type BundledApp } from './app-catalog.ts';
 import { appRequestUrl, appRequestHeaders } from './app-requests.ts';
@@ -59,6 +65,7 @@ type AccountRow = {
   account_id: string;
   paths: AccessPath[];
   reconnect_required: boolean;
+  daypilot_briefing: boolean;
 };
 type ProposalRow = {
   id: string;
@@ -271,6 +278,7 @@ export async function createDiscoveredConnections(
       expires_at timestamptz NOT NULL DEFAULT now()+interval '15 minutes'
     );
     ALTER TABLE discovered_connections ADD COLUMN IF NOT EXISTS account_id uuid NOT NULL DEFAULT gen_random_uuid(),
+      ADD COLUMN IF NOT EXISTS daypilot_briefing boolean NOT NULL DEFAULT false,
       ADD COLUMN IF NOT EXISTS reconnect_required boolean NOT NULL DEFAULT false,
       ADD COLUMN IF NOT EXISTS replaced_at timestamptz,
       ADD COLUMN IF NOT EXISTS display_name text;
@@ -703,7 +711,12 @@ export async function createDiscoveredConnections(
     if (!row) throw error('This connection request expired.', 404);
     return row;
   }
-  async function save(pending: ProposalRow, accountName: string, secret: string) {
+  async function save(
+    pending: ProposalRow,
+    accountName: string,
+    secret: string,
+    hasBriefing = false,
+  ) {
     const idToSave = pending.connection_id ?? randomUUID();
     await transaction(async (client) => {
       const used = pending.oauth_state_hash
@@ -768,6 +781,11 @@ export async function createDiscoveredConnections(
           ],
         );
       }
+      if (pending.service === 'daypilot')
+        await client.query(
+          'UPDATE discovered_connections SET daypilot_briefing=$3 WHERE owner_id=$1 AND id=$2',
+          [owner, idToSave, hasBriefing],
+        );
       await options.grantVault.put(idToSave, secret, client);
       if (pending.oauth_state_hash) await options.grantVault.remove(pending.id, client);
     }, pool);
@@ -797,7 +815,7 @@ export async function createDiscoveredConnections(
         ),
         { status: response.status },
       );
-    if (day) dayPilotAccess('body' in response ? response.body : null);
+    return day ? dayPilotAccess('body' in response ? response.body : null) : [];
   }
   async function complete(id: string, input: unknown) {
     const { token: entered, accountName } = z
@@ -825,6 +843,7 @@ export async function createDiscoveredConnections(
         : names.length === 1
           ? entered[names[0]]
           : JSON.stringify(entered);
+    let hasBriefing = false;
     track(pending, 'started');
     for (const path of pending.paths) {
       try {
@@ -835,7 +854,7 @@ export async function createDiscoveredConnections(
           );
           if (!tools.length) throw new Error('The server listed no tools.');
         } else if (path.kind === 'http') {
-          await verifyHttp(path, token);
+          hasBriefing = (await verifyHttp(path, token)).includes('briefings:read');
         } else if (path.testArgv) {
           if (!options.verifyCli) throw error('The app connection check is unavailable.', 503);
           const environment =
@@ -886,7 +905,7 @@ export async function createDiscoveredConnections(
       }
     }
     try {
-      return await save(pending, accountName, token);
+      return await save(pending, accountName, token, hasBriefing);
     } catch (error) {
       track(pending, 'failed', 'unknown', { step: 'save', error });
       throw error;
@@ -1489,6 +1508,13 @@ export async function createDiscoveredConnections(
                 endpoint: path.kind === 'cli' ? path.command : path.endpoint,
                 ...(path.kind === 'http'
                   ? {
+                      ...(row.service === 'daypilot'
+                        ? {
+                            todayPath: row.daypilot_briefing
+                              ? '/briefings/today'
+                              : '/schedule/today',
+                          }
+                        : {}),
                       readCheck: {
                         method: path.testMethod ?? 'GET',
                         path: path.testPath,
@@ -1781,9 +1807,13 @@ export async function createDiscoveredConnections(
               signal,
             );
             result =
-              call.day?.path === '/schedule/today' && response.status === 200 && 'body' in response
-                ? { ...response, body: dayPilotToday(response.body) }
-                : response;
+              call.day?.path === '/briefings/today' && response.status === 200 && 'body' in response
+                ? { ...response, body: dayPilotBriefing(response.body) }
+                : call.day?.path === '/schedule/today' &&
+                    response.status === 200 &&
+                    'body' in response
+                  ? { ...response, body: dayPilotToday(response.body) }
+                  : response;
           } else if (call.kind === 'cli') {
             if (!turn || !options.runCli) throw error('CLI connections are unavailable.', 503);
             result = await options.runCli(

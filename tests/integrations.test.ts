@@ -16255,3 +16255,106 @@ test('DayPilot refuses broad writes, unsafe links, spoofed email sources and mis
     );
   assert.throws(() => post('/decisions/1/approve', {}));
 });
+
+test('DayPilot briefing-only access uses Today gaps without counting drafts twice', async () => {
+  const { dayPilotAccess, dayPilotBriefing, dayPilotRequest, dayPilotBase } =
+    await import('../src/server/daypilot.ts');
+  assert.deepEqual(dayPilotAccess({ token: { scopes: ['briefings:read'] } }), ['briefings:read']);
+  for (const gap of [35, 15]) {
+    const today = {
+      date: '2026-12-12',
+      timezone: 'America/Chicago',
+      asOf: '2026-12-12T18:00:00Z',
+      planRevision: gap === 35 ? 1 : 2,
+      current: null,
+      next: {
+        title: 'Review deck',
+        start: '2026-12-12T19:00:00Z',
+        end: '2026-12-12T19:20:00Z',
+        state: 'approved',
+      },
+      actions: [
+        { taskId: 'T', approvedMinutes: 35 - gap, draftMinutes: 10, remainingMinutes: gap },
+      ],
+      remainingMinutes: gap,
+      blockers: [],
+      decisions: [],
+    };
+    const summary = dayPilotBriefing(today);
+    assert.deepEqual(summary.briefing, today);
+    assert.match(summary.localNext![0], /1:00:00.*CST/);
+  }
+  assert.equal(
+    dayPilotRequest(dayPilotBase, dayPilotBase + '/schedule/fit/T', 'GET', undefined)?.kind,
+    'read',
+  );
+});
+
+test(
+  'private DayPilot setup selects the granted Today route without idle reads or retries',
+  { skip: !process.env.TEST_DATABASE_URL },
+  async (t) => {
+    const db = await hostedDatabase();
+    const app = Fastify();
+    t.after(async () => {
+      await app.close();
+      await db.close();
+    });
+    const ownerId = 'fixture-briefing';
+    const requests: string[] = [];
+    const fixture = 'fixture-private-value';
+    const connections = await createDiscoveredConnections(db.pool, {
+      ownerId,
+      baseUrl: 'http://localhost:4310',
+      grantVault: await createAppGrantVault(db.pool, { ownerId, keyStore: installationKeyStore }),
+      oauth: createDiscoveredOAuth(),
+      transport: createDiscoveredTransport(
+        async (input, init) => {
+          const request = new Request(input, init);
+          assert.equal(request.method, 'GET');
+          assert.equal(request.headers.get('Authorization'), 'Bearer ' + fixture);
+          requests.push(request.url);
+          if (request.url.endsWith('/me'))
+            return Response.json({ token: { scopes: ['briefings:read'] } });
+          assert.equal(request.url, 'https://daypilot-cr.vercel.app/api/v1/briefings/today');
+          return Response.json({
+            date: '2026-12-12',
+            asOf: '2026-12-12T17:00:00Z',
+            timezone: 'America/Chicago',
+            planRevision: 3,
+            current: null,
+            next: null,
+            blockers: [{ id: 'B' }],
+            decisions: [{ id: 'D' }],
+            actions: [],
+            remainingMinutes: 15,
+          });
+        },
+        async (address) => address,
+      ),
+    });
+    connections.registerRoutes(app);
+    const start = await connections.signIn('daypilot');
+    const id = new URL(start.url, 'http://localhost:4310').searchParams.get('connect');
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/apps/discovery/' + id + '/complete',
+      payload: { token: fixture, accountName: 'Nod' },
+    });
+    assert.equal(response.statusCode, 200, response.body);
+    const catalog = await connections.search('daypilot');
+    const account = catalog.accounts[0],
+      path = account.paths[0];
+    assert.ok('todayPath' in path && path.todayPath === '/briefings/today');
+    assert.equal(requests.length, 1);
+    const result = await connections.execute('CONNECTED_HTTP', {
+      connectionId: account.connectionId,
+      pathId: path.id,
+      method: 'GET',
+      path: path.todayPath,
+    });
+    assert.match(JSON.stringify(result), /remainingMinutes":15/);
+    assert.ok(!JSON.stringify([response.body, catalog, result]).includes(fixture));
+    assert.equal(requests.length, 2);
+  },
+);

@@ -5,7 +5,7 @@ import { z } from 'zod';
 
 export const dayPilotBase = 'https://daypilot-cr.vercel.app/api/v1';
 const lookup =
-  /^\/(?:me|schedule\/(?:today|plans\/\d{4}-\d{2}-\d{2}|sessions)|briefings\/today|blockers|projects|(?:tasks|decisions)(?:\/[\w-]+)?|operations\/[\w-]+)$/;
+  /^\/(?:me|schedule\/(?:today|fit\/[\w-]+|plans\/\d{4}-\d{2}-\d{2}|sessions)|briefings\/today|blockers|projects|(?:tasks|decisions)(?:\/[\w-]+)?|operations\/[\w-]+)$/;
 
 const identifier = z.string().regex(/^[a-zA-Z0-9_-]{1,160}$/);
 const capture = z.strictObject({
@@ -57,8 +57,55 @@ export function dayPilotAccess(value: unknown) {
   const missing = ['schedule:read', 'tasks:read', 'blockers:read'].filter(
     (s) => !scopes.includes(s),
   );
-  if (missing.length) throw new Error('Missing DayPilot access: ' + missing.join(', '));
+  if (missing.length && !scopes.includes('briefings:read'))
+    throw new Error('Missing DayPilot access: ' + missing.join(', ') + ' or briefings:read');
   return scopes;
+}
+
+const briefingWindow = z
+  .object({
+    start: z.iso.datetime({ offset: true }),
+    end: z.iso.datetime({ offset: true }),
+    state: z.string(),
+    title: z.string(),
+  })
+  .nullable();
+const briefing = z.object({
+  date: z.iso.date(),
+  timezone: z.string(),
+  asOf: z.iso.datetime({ offset: true }),
+  planRevision: z.number().int().nullable(),
+  remainingMinutes: z.number().nonnegative(),
+  current: briefingWindow,
+  next: briefingWindow,
+  actions: z.array(
+    z.object({
+      taskId: identifier,
+      remainingMinutes: z.number().nullable(),
+      approvedMinutes: z.number(),
+      draftMinutes: z.number(),
+    }),
+  ),
+  blockers: z.array(z.unknown()),
+  decisions: z.array(z.unknown()),
+});
+
+export function dayPilotBriefing(body: unknown) {
+  const brief = briefing.parse(body);
+  const format = new Intl.DateTimeFormat('en-CA', {
+    dateStyle: 'medium',
+    timeStyle: 'long',
+    timeZone: brief.timezone,
+  });
+  const local = (window: typeof brief.current) =>
+    window ? [window.start, window.end].map((time) => format.format(new Date(time))) : null;
+  return {
+    today: 'https://daypilot-cr.vercel.app/today',
+    checkedAt: brief.asOf,
+    localCurrent: local(brief.current),
+    localNext: local(brief.next),
+    briefing: body,
+  };
 }
 
 const snapshot = z.object({
@@ -98,14 +145,23 @@ export function dayPilotToday(body: unknown) {
 
 type Write = Exclude<ReturnType<typeof dayPilotRequest>, undefined | { kind: 'read' }>;
 type Receipt = {
-  state: 'uncertain' | 'pending' | 'created' | 'awaiting_user_review';
+  state:
+    | 'uncertain'
+    | 'pending'
+    | 'created'
+    | 'awaiting_user_review'
+    | 'accepted'
+    | 'declined'
+    | 'obsolete'
+    | 'unknown';
   taskId?: string;
   operationId?: string;
   decisionId?: string;
 };
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const taskResult = z.object({
-  task: z.object({ id: identifier }),
+  task: z.object({ id: identifier }).optional(),
+  taskId: identifier.optional(),
   operationId: identifier,
   vikunjaWrite: z.string(),
 });
@@ -134,6 +190,11 @@ export async function submitDayPilot(input: {
   }
   const identity = await read('/me');
   const scopes = dayPilotAccess(identity);
+  if (
+    !scopes.includes('tasks:read') ||
+    (action.kind === 'propose' && !scopes.includes('schedule:read'))
+  )
+    throw new Error('DayPilot submission requires readback access.');
   const scope = action.kind === 'capture' ? 'tasks:capture' : 'schedule:propose';
   if (!scopes.includes(scope)) throw new Error('Missing DayPilot scope: ' + scope);
   const account = hash(
@@ -259,15 +320,27 @@ export async function submitDayPilot(input: {
     };
     await save(receipt);
     const decision = z
-      .object({ id: z.literal(decisionId), taskIds: z.array(identifier) })
+      .object({
+        id: z.literal(decisionId),
+        taskIds: z.array(identifier),
+        outcome: z.enum(['pending', 'accepted', 'declined', 'obsolete', 'unknown']),
+        status: z.string(),
+      })
       .parse(await read('/decisions/' + decisionId));
     if (!decision.taskIds.includes(action.body.sessions[0].taskId))
       throw new Error('DayPilot decision does not match the intended task.');
-    receipt.state = 'awaiting_user_review';
+    receipt.state =
+      decision.outcome === 'pending'
+        ? decision.status === 'open'
+          ? 'awaiting_user_review'
+          : 'unknown'
+        : decision.outcome;
     await save(receipt);
     return { status: 202, body: receipt };
   }
-  const { task, operationId, vikunjaWrite } = taskResult.parse(response.body);
+  const parsed = taskResult.parse(response.body);
+  const { operationId, vikunjaWrite } = parsed;
+  const task = { id: identifier.parse(parsed.task?.id ?? parsed.taskId) };
   const receipt: Receipt = { state: 'pending', taskId: task.id, operationId };
   await save(receipt);
   const operation = z

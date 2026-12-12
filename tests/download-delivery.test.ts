@@ -818,7 +818,7 @@ test(
                       sync: { pending: outcome === 'pending' },
                     },
                     '/operations/O': { id: 'O', state: outcome },
-                    '/decisions/D': { id: 'D', taskIds: ['T'] },
+                    '/decisions/D': { id: 'D', taskIds: ['T'], status: 'open', outcome: 'pending' },
                   };
                   assert.ok(Object.hasOwn(records, path));
                   return { status: 200, body: records[path] };

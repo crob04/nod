@@ -144,3 +144,5 @@ Ask “What am I up to today?” for the next action in your plan’s timezone, 
 Ask Nod to add a task to a specific project or propose a slot for one existing task. These actions require a saved Nod task and the corresponding DayPilot grant, `tasks:capture` or `schedule:propose`. Connecting for reads does not grant either. A proposal awaits your review in DayPilot.
 
 Nod saves a receipt before submission. It holds repeated matching requests for reconciliation, even after reconnecting. Ask “Did that go through?” to check the task, operation or decision. If no identifier came back, check the project before creating anything else.
+
+For the daily briefing alone, a dedicated token with only `briefings:read` is enough. When this permission is present at setup, Nod offers the single Today briefing request instead of assembling a summary from separate records. The remaining review gap comes from DayPilot at the reported plan revision. Task details, scheduling options and submission checks require the corresponding additional permissions.
