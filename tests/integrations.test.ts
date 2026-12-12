@@ -16373,14 +16373,28 @@ test(
       await db.close();
     });
     await client.query(
+      'CREATE TABLE IF NOT EXISTS coordination_assignments(owner_id text,project text,work_ref text,payload jsonb,relay text,state text,receipt jsonb)',
+    );
+    await client.query(
       'CREATE TABLE IF NOT EXISTS daypilot_receipts(owner_id text,kind text,receipt jsonb,created_at timestamptz)',
     );
+    const records = ['done', 'open', 'open'].map((state, i) => ({
+      id: String(i),
+      version: '1',
+      available: true,
+      data: {
+        state,
+        title: 'Review',
+        updated_at: i === 1 ? '2026-10-02T10:00:00Z' : '2026-12-01T09:00:00Z',
+        result: i === 0 ? 'Checked export' : '',
+      },
+    }));
     const run = (args: unknown, owner = 'one', hour = 10) =>
       coordinate(
         client,
         owner,
         coordinationInput.parse(args),
-        { id: 'work', sources: async () => [], read: async () => ({ records: [] }) },
+        { id: 'work', sources: async () => [], read: async () => ({ records }) },
         AbortSignal.timeout(3000),
         new Date(Date.UTC(2026, 11, 1, hour)),
       );
@@ -16393,6 +16407,22 @@ test(
       minutes: null,
     };
     assert.deepEqual((await run({ kind: 'today' })).alert, false);
+    const { z } = await import('zod');
+    const portfolio = await run({ kind: 'week' });
+    assert.match(JSON.stringify(portfolio.tasks), /submission":"private/);
+    assert.deepEqual(
+      Object.values(
+        z
+          .object({
+            outcomes: z.array(z.string()),
+            stalled: z.array(z.string()),
+            possibleDuplicates: z.array(z.string()),
+          })
+          .parse(portfolio.week),
+      ).map((items) => items.length),
+      [1, 1, 2],
+    );
+
     assert.equal((await run(conflict)).ask, true);
     assert.equal((await run(conflict)).ask, false);
     await run({

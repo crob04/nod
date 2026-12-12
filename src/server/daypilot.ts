@@ -1,3 +1,5 @@
+import { secretTextSpans } from './redaction.ts';
+import { personalSecret } from './memory-tree.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import type { DiscoveredTransport } from '../ports/discovered.ts';
@@ -9,6 +11,8 @@ const lookup =
 
 const identifier = z.string().regex(/^[a-zA-Z0-9_-]{1,160}$/);
 const safe = (s: string) =>
+  !secretTextSpans(s).length &&
+  !personalSecret(s) &&
   !/https?:|@|[\r\n]|dpat_|bearer |password|secret|token|api[_ -]?key|sk-|gh[pousr]_/i.test(s);
 const fact = z
   .string()

@@ -183,3 +183,13 @@ Ask “What needs me today?”, “What are my agents doing?” or “How did th
 Nod can point out what a new idea would displace. Keep the plan, defer the idea or choose a swap. The same deadline won't trigger the same challenge again. A choice alone doesn't move a calendar entry.
 
 You can decline a work check-in or tell Nod to stop asking. If you say you're reviewing a proposal until 3, Nod can use that context until then without logging time or starting a task.
+
+## Assign a task
+
+Nod can offer a saved task to an available agent within your project instructions and rules. The receiver must check holds, dependencies and existing ownership. Without a receiver, the assignment stays private. Ask for status to reconcile a missing acknowledgement. Silence never releases the assignment. A relay through Dot keeps the original agent responsible.
+
+Self-hosted servers can use a dedicated Agent Ops gateway with server-only `NOD_AGENT_OPS_ORIGIN` (HTTPS) and `NOD_AGENT_OPS_TOKEN`. Leave these unset to disable delivery. This requires a gateway to the authorized ClickUp assignment channel. Pointing at a mailbox or DayPilot won't deliver work.
+
+- `GET /v1/capacity` takes project and workRef. Return owner, project, workRef, grant (`assignments:submit`), revision, held, active (agent or null), dependencies and routes. Each route includes agent, capabilities, resources, available (true, false or null), relay (agent or null) and, for repository work, contract with repository, revision and the full project requirements. Include exact Git, preservation, tests and release instructions.
+- `POST /v1/assignments` receives the assignment and its exclusions, resources, sources, deliverable, acceptance, contract if applicable, origin, relay, fingerprint and policyRevision. Recheck authorization, project restrictions, contract, receiver, availability, dependencies, ownership and holds atomically. Reject stale revisions, cycles, duplicate claims and privilege changes. Bind the Idempotency-Key to the payload. Record in Agent Ops before acknowledging.
+- Return the same receipt through `GET /v1/receipt` with project, workRef and key. Include owner, project, workRef, agent, key, receipt ID in receipt, increasing sequence, state, evidence references and at with offset. Verified work also needs a distinct verifiedBy identity. Revoke access at the gateway to stop future requests.

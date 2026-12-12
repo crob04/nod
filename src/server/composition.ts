@@ -1,3 +1,4 @@
+import { assignment, assignmentInput } from './assignments.ts';
 import { coordinationBridge } from '../providers/coordination.ts';
 import { codexEvidence, lookupInput } from './codex-evidence.ts';
 import { coordinate, coordinationInput, initializeCoordination } from './coordination.ts';
@@ -1187,6 +1188,10 @@ async function initializeApplication(
   });
   await tasks.initialize();
   await initializeCoordination(pool);
+  const receiver = coordinationBridge(
+    process.env.NOD_AGENT_OPS_ORIGIN,
+    process.env.NOD_AGENT_OPS_TOKEN,
+  );
   const codexSource = coordinationBridge(process.env.NOD_CODEX_ORIGIN, process.env.NOD_CODEX_TOKEN);
   const workSource = createTaskObservations(pool, ownerId, createRedactor(secrets));
   async function describeModelChoice(input: Record<string, unknown>) {
@@ -1582,6 +1587,18 @@ async function initializeApplication(
       const turnLock = provenance.signal
         ? { turnId: provenance.turnId, signal: provenance.signal }
         : provenance.turnId;
+      if (action === 'NOD_assignment') {
+        const result = await assignment(
+          assignmentInput.parse(args),
+          ownerId,
+          provenance.turnId,
+          receiver,
+          provenance.signal ?? AbortSignal.timeout(30000),
+          (fn) => withTurnLock(turnLock, fn),
+        );
+        await ledger.action(provenance.turnId, action, provenance.basis ?? { kind: 'approved' });
+        return untrustedBlock('Agent Ops evidence', JSON.stringify(result));
+      }
       if (action === 'NOD_codex') {
         const input = lookupInput.parse(args);
         const result = await codexEvidence(
@@ -1982,7 +1999,8 @@ async function initializeApplication(
         isComputerAction(action)
       )
         return;
-      if (action === 'NOD_codex') lookupInput.parse(args);
+      if (action === 'NOD_assignment') assignmentInput.parse(args);
+      else if (action === 'NOD_codex') lookupInput.parse(args);
       else if (action === 'NOD_coordination') coordinationInput.parse(args);
       else if (action === 'NOD_limits_update') limitsInput.parse(args);
       else if (action.startsWith('NOD_')) {
@@ -2763,8 +2781,14 @@ async function initializeApplication(
       manage: async (turn, action, args, { admit, signal, ...provenance }) => {
         if (action === 'coordination') {
           const input =
-            args.kind === 'codex' ? lookupInput.parse(args) : coordinationInput.parse(args);
-          const operation = input.kind === 'codex' ? 'NOD_codex' : 'NOD_coordination';
+            assignmentInput.safeParse(args).data ??
+            (args.kind === 'codex' ? lookupInput.parse(args) : coordinationInput.parse(args));
+          const operation =
+            'project' in input && input.kind !== 'codex'
+              ? 'NOD_assignment'
+              : input.kind === 'codex'
+                ? 'NOD_codex'
+                : 'NOD_coordination';
           const verdict = await trust.check(turn, operation, input, signal);
           return approvals.request(turn, operation, input, {
             ...provenance,

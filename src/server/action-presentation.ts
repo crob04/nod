@@ -32,6 +32,9 @@ export function actionTitle(action: string) {
 }
 
 const nodActions: Array<[string, string]> = [
+  ['NOD_assignment', 'Coordinate an Agent Ops assignment'],
+  ['NOD_codex', 'Read Codex work evidence'],
+  ['NOD_coordination', 'Review priorities and planning preferences'],
   ['NOD_browser', 'Continue in the browser'],
   ['NOD_vault_allow', 'Use a saved sign-in'],
   ['NOD_limits_update', 'Change spending limits'],

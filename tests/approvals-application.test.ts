@@ -1111,6 +1111,53 @@ test(
 
     try {
       await t.test(
+        'coordination uses the authorized turn and refuses unapproved preference changes',
+        async () => {
+          const run = async (args: Record<string, unknown>) => {
+            const text = 'Inspect my saved priorities ' + randomUUID();
+            asked.add(text);
+            const id = await propose('coordination', args, 'manage_personal_context', text);
+            assert.deepEqual(await approvalsFor(id), []);
+            return JSON.stringify(results.get(id));
+          };
+          const result = await run({ kind: 'today' });
+          assert.match(result, /coordination/);
+          assert.match(result, /dayPilot/);
+          const pending = await propose('coordination', {
+            kind: 'preferences',
+            checkIns: false,
+            challenges: true,
+          });
+          const [entry] = await approvalsFor(pending);
+          assert.equal(entry.status, 'pending');
+          assert.equal(
+            (
+              await pool.query(
+                "SELECT 1 FROM coordination_notes WHERE owner_id=$1 AND subject='preferences'",
+                [ownerId],
+              )
+            ).rowCount,
+            0,
+          );
+          const declined = await request('POST', '/api/messages', {
+            text: 'No',
+            replyToMessageId: entry.confirmation_message_id,
+            clientMessageId: randomUUID(),
+          });
+          await waitFor(declined.json().turnId, 'succeeded');
+          assert.equal(
+            (
+              await pool.query(
+                "SELECT 1 FROM coordination_notes WHERE owner_id=$1 AND subject='preferences'",
+                [ownerId],
+              )
+            ).rowCount,
+            0,
+          );
+        },
+      );
+
+      await t.test(
         'Stop cancels schedule reviews before a confirmation or schedule is saved',
         async () => {
           for (const purpose of [undefined]) {

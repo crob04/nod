@@ -932,6 +932,95 @@ test(
             JSON.stringify(await report({ ...blocked, status: 'failed' })),
             /argumentsChanged":true/,
           );
+          const { assignment, assignmentInput } = await import('../src/server/assignments.ts');
+          const { coordinationBridge } = await import('../src/providers/coordination.ts');
+          const scope = { project: 'demo', workRef: 'export' };
+          const order = {
+            ...scope,
+            kind: 'assign',
+            agent: 'worker',
+            capability: 'export',
+            objective: 'Recover export',
+            exclusions: ['No publication'],
+            resources: ['deck'],
+            sources: ['design'],
+            deliverable: 'PDF',
+            acceptance: 'Read the saved bytes',
+          };
+          let heldProject = true,
+            loop = true,
+            deliveries = 0,
+            sequence = 1,
+            operation = '';
+          const receiver = coordinationBridge(
+            'https://receiver.invalid',
+            'fixture',
+            async (url, init) => {
+              if (String(url).includes('/capacity'))
+                return Response.json({
+                  ...scope,
+                  owner: ownerId,
+                  grant: 'assignments:submit',
+                  revision: 'r1',
+                  held: heldProject,
+                  active: null,
+                  dependencies: [],
+                  routes: [
+                    {
+                      agent: 'worker',
+                      available: true,
+                      capabilities: ['export'],
+                      resources: ['deck'],
+                      relay: loop ? 'Nod' : 'Dot',
+                    },
+                  ],
+                });
+              if (init?.method === 'POST') {
+                deliveries++;
+                operation = new Headers(init.headers).get('Idempotency-Key')!;
+                assert.equal(JSON.parse(String(init.body)).relay, 'Dot');
+                throw new Error('Acknowledgement lost');
+              }
+              return Response.json({
+                ...scope,
+                owner: ownerId,
+                agent: 'worker',
+                key: operation,
+                receipt: 'receipt1',
+                sequence,
+                state: sequence === 1 ? 'acknowledged' : 'verified',
+                evidence: ['pdf-hash'],
+                at: '2026-12-01T10:55:00Z',
+                verifiedBy: 'reviewer',
+              });
+            },
+          );
+          const delegate = (
+            args: unknown,
+            signal = new AbortController().signal,
+            offline = false,
+          ) =>
+            assignment(
+              assignmentInput.parse(args),
+              ownerId,
+              turnId,
+              offline ? undefined : receiver,
+              signal,
+              (fn) => threads.withTurnLock({ turnId, signal }, fn),
+            );
+          assert.match(JSON.stringify(await delegate(order, undefined, true)), /disconnected/);
+          assert.match(JSON.stringify(await delegate(order)), /held/);
+          heldProject = false;
+          await assert.rejects(delegate(order), /receiver/);
+          loop = false;
+          await assert.rejects(delegate({ ...order, agent: 'unknown' }), /Conflicting/);
+          await assert.rejects(delegate(order, AbortSignal.abort()));
+          assert.equal(deliveries, 0);
+          await Promise.all([delegate(order), delegate(order)]);
+          assert.equal(deliveries, 1);
+          sequence = 2;
+          assert.match(JSON.stringify(await delegate({ ...scope, kind: 'receipt' })), /verified/);
+          assert.equal(deliveries, 1);
           const recovery = {
             ...blocked,
             eventRef: 'export-recovered',
@@ -949,6 +1038,24 @@ test(
           });
           assert.equal(new Set([...reports.values()].map((r) => r.workRef)).size, 1);
           assert.equal(reports.size, 3);
+          const { coordinate, initializeCoordination } =
+            await import('../src/server/coordination.ts');
+          const { createTaskObservations } = await import('../src/server/task-observations.ts');
+          await initializeCoordination(db.pool);
+          const today = await threads.withTurnLock(turnId, (client) =>
+            coordinate(
+              client,
+              ownerId,
+              { kind: 'today' },
+              createTaskObservations(client, ownerId, (x) => x),
+              AbortSignal.timeout(3000),
+            ),
+          );
+          assert.equal(today.alert, false);
+          assert.match(JSON.stringify(today.assignments), /verified/);
+          assert.match(JSON.stringify(today.reports), /Export delivered/);
+          assert.doesNotMatch(JSON.stringify(today.reports), /Export blocked|Export started/);
+
           outcome = 'lost';
           const lost = { ...blocked, eventRef: 'lost' };
           await assert.rejects(report(lost), /response lost/);
@@ -962,6 +1069,7 @@ test(
           ]);
           const reopened = createTasks({ pool: db.pool, ownerId });
           const checkpoint = await reopened.context(turn);
+          assert.match(JSON.stringify(checkpoint?.progress.assignment), /verified/);
           assert.equal(checkpoint?.progress.stepIndex, 2);
           assert.equal(checkpoint?.progress.steps[2], 'Export PDF');
           assert.match(JSON.stringify(checkpoint?.progress.dayPilot), /"decisionId":"D"/);

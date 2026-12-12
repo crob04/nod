@@ -751,6 +751,7 @@ export function createTasks(options: {
     const row = (
       await pool.query(
         `SELECT t.*,
+        (SELECT jsonb_build_object('assignment',c.payload,'state',c.state,'relay',c.relay,'receipt',c.receipt-'key'-'owner') FROM coordination_assignments c WHERE c.owner_id=t.owner_id AND c.task_id=t.id) AS assignment,
         ARRAY(SELECT jsonb_build_object('kind',r.kind,'revision',r.revision,'connectionId',r.connection_id,'result',r.receipt,'recordedAt',r.created_at)
           FROM daypilot_receipts r WHERE r.owner_id=t.owner_id AND r.task_id=t.id ORDER BY r.created_at DESC LIMIT 12) AS daypilot,
         ARRAY(SELECT jsonb_build_object('name',a.name,'id',a.id,'role',m.role)
@@ -775,6 +776,7 @@ export function createTasks(options: {
         waitingFor: row.waiting_for,
         files: row.files,
         dayPilot: row.daypilot,
+        assignment: row.assignment,
       },
       doneWhen: row.done_when,
       revision: row.revision,
@@ -791,6 +793,10 @@ export function createTasks(options: {
         state text NOT NULL DEFAULT 'open' CHECK (state IN ('open','done','cancelled')),
         result text NOT NULL DEFAULT '', created_at timestamptz NOT NULL DEFAULT now(),
         updated_at timestamptz NOT NULL DEFAULT now(), closed_at timestamptz
+      );
+      CREATE TABLE IF NOT EXISTS coordination_assignments(
+        owner_id text NOT NULL,project text NOT NULL,work_ref text NOT NULL,task_id uuid NOT NULL,revision integer NOT NULL,operation_key uuid UNIQUE NOT NULL,payload jsonb NOT NULL,state text NOT NULL,relay text,receipt jsonb,
+        PRIMARY KEY(owner_id,project,work_ref), UNIQUE(owner_id,task_id)
       );
       CREATE TABLE IF NOT EXISTS daypilot_receipts (
         owner_id text NOT NULL, account text NOT NULL, intent text NOT NULL,

@@ -192,6 +192,7 @@ export interface RuntimeContext {
       stepIndex: number;
       waitingFor: import('../shared/contracts.ts').TaskWait[];
       files: { name: string; id: string; role: string }[];
+      assignment?: unknown;
       dayPilot: {
         kind: string;
         revision: number;

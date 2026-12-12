@@ -108,6 +108,7 @@ export async function coordinate(
       return first ? { ask: true, ...input } : { ask: false, choice: state[subject]?.choice };
     }
     default: {
+      const weekStart = new Date(+now - 7 * 86400000);
       const batch = await source.read('tasks', { asOf: now.toISOString() }, signal);
       const history = (
         await client.query(
@@ -116,19 +117,69 @@ export async function coordinate(
           [owner],
         )
       ).rows;
+      const tasks = batch.records
+        .filter((r) => r.available)
+        .map(({ id, data }) => {
+          const workRef = createHash('sha256')
+            .update(JSON.stringify([owner, id]))
+            .digest('hex');
+          const reported = history.find((r) => r.event.workRef === workRef);
+          const stale = Date.parse(String(data.updated_at)) < +weekStart;
+          const waiting = Array.isArray(data.waiting_for) && data.waiting_for.length > 0;
+          const outcome =
+            data.state === 'done'
+              ? 'succeeded'
+              : data.state === 'cancelled'
+                ? 'cancelled'
+                : waiting
+                  ? 'blocked'
+                  : undefined;
+          const pending =
+            outcome && !reported
+              ? {
+                  status: outcome,
+                  occurredAt: data.updated_at,
+                  summary: String(data.result || data.now_text || '').slice(0, 300),
+                  submission: 'private',
+                }
+              : undefined;
+          return { ...data, title: data.title, state: data.state, workRef, stale, pending };
+        });
+      const week =
+        input.kind === 'week'
+          ? {
+              since: weekStart.toISOString(),
+              outcomes: tasks.filter((t) => !t.stale && t.state !== 'open').map((t) => t.workRef),
+              stalled: tasks.filter((t) => t.stale && t.state === 'open').map((t) => t.workRef),
+              possibleDuplicates: tasks
+                .filter(
+                  (t, i) =>
+                    t.state === 'open' &&
+                    tasks.some(
+                      (other, j) =>
+                        i !== j &&
+                        other.state === 'open' &&
+                        String(t.title).trim().toLowerCase() ===
+                          String(other.title).trim().toLowerCase(),
+                    ),
+                )
+                .map((t) => t.workRef),
+            }
+          : undefined;
       return {
         asOf: now,
         preferences,
         focus: state.focus ?? null,
         decisions: notes.filter((n) => n.subject.startsWith('priority:')).map((n) => n.data),
-        tasks: batch.records.map(({ id, data }) => ({
-          workRef: createHash('sha256')
-            .update(JSON.stringify([owner, id]))
-            .digest('hex'),
-          ...data,
-          stale: Date.parse(String(data.updated_at)) < +now - 7 * 86400000,
-        })),
+        tasks,
+        week,
         partial: !!batch.nextCursor || history.length === 50,
+        assignments: (
+          await client.query(
+            `SELECT project,work_ref,payload->>'agent' AS agent,payload->>'deliverable' AS deliverable,relay,state,receipt-'owner'-'key' AS evidence FROM coordination_assignments WHERE owner_id=$1 ORDER BY receipt->>'at' DESC NULLS FIRST LIMIT 50`,
+            [owner],
+          )
+        ).rows,
         reports: history,
         dayPilot: 'Check Today separately when connected',
         alert: false,
