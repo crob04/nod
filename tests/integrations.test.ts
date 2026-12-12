@@ -11589,7 +11589,36 @@ test(
     const grantVault = await createAppGrantVault(pool, { ownerId: owner, keyStore });
     const image = Buffer.from('synthetic agenda image');
     const toolCalls: unknown[] = [];
+    const dayCalls: string[] = [];
     const transport = createDiscoveredTransport(async (input, init) => {
+      if (String(input).startsWith('https://daypilot-cr.vercel.app/api/v1/')) {
+        assert.equal(init?.method, 'GET');
+        assert.equal(init?.redirect, 'manual');
+        const path = new URL(String(input)).pathname;
+        dayCalls.push(path);
+        if (path.endsWith('/schedule/today'))
+          return Response.json({
+            date: '2026-03-08',
+            timezone: 'America/Chicago',
+            planRevision: 4,
+            planStatus: 'draft',
+            approvedSessions: [],
+            draftSessions: ['t'],
+            openDecisionIds: ['d'],
+            freshness: { asOf: '2026-03-08T08:00:00Z' },
+            recommendation: {
+              taskId: 't',
+              session: { start: '2026-03-08T07:50:00Z', end: '2026-03-08T08:10:00Z' },
+            },
+          });
+        if (path.endsWith('/blockers'))
+          return Response.json(
+            String(input).includes('cursor=two')
+              ? { data: [{ id: 'B' }], nextCursor: null }
+              : { data: [], nextCursor: 'two' },
+          );
+        return Response.json({ error: 'revoked' }, { status: 401 });
+      }
       if (String(input) === 'https://fixture.example/api/records')
         return Response.json(
           { error: { code: 'invalid_field', detail: `Rejected ${encoded}` } },
@@ -11660,6 +11689,42 @@ test(
       grantVault,
       transport,
       oauth: {} as Parameters<typeof createDiscoveredConnections>[1]['oauth'],
+    });
+    await t.test('DayPilot has no idle traffic and follows only requested read pages', async () => {
+      const connectionId = randomUUID(),
+        pathId = randomUUID();
+      await pool.query(
+        'INSERT INTO discovered_connections(id,owner_id,service,name,account_name,paths) VALUES($1,$2,$3,$4,$5,$6)',
+        [
+          connectionId,
+          owner,
+          'daypilot',
+          'DayPilot',
+          'Fixture',
+          JSON.stringify([{ ...appAccessPath(bundledApps.get('daypilot')!), id: pathId }]),
+        ],
+      );
+      await grantVault.put(connectionId, token);
+      const get = (path: string, method = 'GET') =>
+        discovered.execute('CONNECTED_HTTP', { connectionId, pathId, method, path });
+      await discovered.list();
+      assert.equal(dayCalls.length, 0);
+      assert.match(
+        JSON.stringify(await get('/schedule/today')),
+        /1:50:00.*3:10:00.*openDecisionIds.*"d"/,
+      );
+      assert.deepEqual(await get('/blockers?state=open'), {
+        status: 200,
+        body: { data: [], nextCursor: 'two' },
+      });
+      assert.deepEqual(await get('/blockers?state=open&cursor=two'), {
+        status: 200,
+        body: { data: [{ id: 'B' }], nextCursor: null },
+      });
+      await assert.rejects(get('/tasks/7'), /401/);
+      await assert.rejects(get('/tasks/7/complete', 'POST'), /Unsupported DayPilot/);
+      assert.equal(dayCalls.length, 4);
+      await pool.query('DELETE FROM discovered_connections WHERE id=$1', [connectionId]);
     });
     const connectionId = randomUUID();
     const httpPath = randomUUID();
@@ -15981,3 +16046,50 @@ test(
     assert.equal((await f.service.activitySources()).length, 0);
   },
 );
+
+test('DayPilot bounds reads and keeps plan groups, stale state and offset-specific local time', async () => {
+  const { dayPilotAccess, dayPilotRequest, dayPilotToday, dayPilotBase } =
+    await import('../src/server/daypilot.ts');
+  const read = (path: string, method = 'GET') =>
+    dayPilotRequest(dayPilotBase, appRequestUrl(dayPilotBase, path), method, undefined);
+  assert.equal(read('/blockers?state=open&cursor=two')?.path, '/blockers');
+  for (const path of [
+    '/tasks/7/start',
+    '/calendar/events',
+    '/schedule/today%2f..',
+    '/integrations/sync',
+  ])
+    assert.throws(() => read(path));
+  assert.throws(() => read('/tasks', 'DELETE'));
+  assert.throws(() => dayPilotAccess({ token: { scopes: ['tasks:read'] } }), /schedule:read/);
+  const plan = {
+    date: '2026-11-01',
+    timezone: 'America/Chicago',
+    planRevision: 3,
+    planStatus: 'approved',
+    openDecisionIds: ['7'],
+    approvedSessions: ['a'],
+    draftSessions: ['b'],
+    freshness: { asOf: '2026-11-01T05:00:00Z', vikunja: { stale: true } },
+    recommendation: {
+      taskId: 't',
+      session: { start: '2026-11-01T06:30:00Z', end: '2026-11-01T07:30:00Z' },
+    },
+  };
+  const today = dayPilotToday(plan);
+  assert.deepEqual(today.snapshot, plan);
+  assert.match(today.localRecommendation![0], /1:30:00.*CDT/);
+  assert.match(today.localRecommendation![1], /1:30:00.*CST/);
+  assert.equal(
+    dayPilotToday({ ...plan, planStatus: 'not_generated', recommendation: null })
+      .localRecommendation,
+    null,
+  );
+  assert.match(
+    dayPilotToday({
+      ...plan,
+      recommendation: { session: { start: '2026-11-01T05:00:00Z', end: '2026-11-01T06:00:00Z' } },
+    }).localRecommendation![0],
+    /12:00:00/,
+  );
+});

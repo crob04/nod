@@ -1,3 +1,4 @@
+import { dayPilotAccess, dayPilotRequest, dayPilotToday } from './daypilot.ts';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { bundledApps, appAccessPath, type BundledApp } from './app-catalog.ts';
 import { appRequestUrl, appRequestHeaders } from './app-requests.ts';
@@ -778,8 +779,12 @@ export async function createDiscoveredConnections(
   }
   async function verifyHttp(path: Extract<AccessPath, { kind: 'http' }>, token: string) {
     if (!path.testPath) throw error('The API path needs a read test.');
+    const url = target(path, path.testPath);
+    const day = dayPilotRequest(path.endpoint, url, path.testMethod ?? 'GET', path.testBody);
+    if (day && (day.path !== '/me' || new URL(url).search))
+      throw error('Test DayPilot with GET /me.');
     const response = await via(path).transport.http(
-      target(path, path.testPath),
+      url,
       headers(path, token),
       path.testMethod ?? 'GET',
       path.testBody,
@@ -791,6 +796,7 @@ export async function createDiscoveredConnections(
         ),
         { status: response.status },
       );
+    if (day) dayPilotAccess('body' in response ? response.body : null);
   }
   async function complete(id: string, input: unknown) {
     const { token: entered, accountName } = z
@@ -1574,7 +1580,10 @@ export async function createDiscoveredConnections(
       if (path.kind !== 'http') throw error('Choose an HTTP access path.');
       const method = z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']).parse(args.method);
       const url = target(path, z.string().parse(args.path));
-      return { row, call: { kind: 'http' as const, path, method, url } };
+      const day = dayPilotRequest(path.endpoint, url, method, args.body);
+      if (row.service === 'daypilot' && (!day || path.auth !== 'bearer'))
+        throw error('Use the fixed DayPilot connection.');
+      return { row, call: { kind: 'http' as const, path, method, url, day } };
     }
     if (action === 'CONNECTED_CLI') {
       if (path.kind !== 'cli') throw error('Choose a CLI access path.');
@@ -1698,15 +1707,19 @@ export async function createDiscoveredConnections(
                 : { [path.env[0]]: token };
           secrets.push(...Object.values(environment));
           let result: unknown;
-          if (call.kind === 'http')
-            result = await via(call.path).transport.http(
+          if (call.kind === 'http') {
+            const response = await via(call.path).transport.http(
               call.url,
               headers(call.path, token),
               call.method,
               call.method === 'GET' ? undefined : args.body,
               signal,
             );
-          else if (call.kind === 'cli') {
+            result =
+              call.day?.path === '/schedule/today' && response.status === 200 && 'body' in response
+                ? { ...response, body: dayPilotToday(response.body) }
+                : response;
+          } else if (call.kind === 'cli') {
             if (!turn || !options.runCli) throw error('CLI connections are unavailable.', 503);
             result = await options.runCli(
               turn.threadId,

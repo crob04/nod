@@ -152,6 +152,10 @@ export async function safeRemoteFetch(
             clearTimeout(timer);
             incoming.destroy();
             const location = incoming.headers.location;
+            if (prepared.redirect === 'manual') {
+              reject(new Error('Redirect refused for a fixed endpoint.'));
+              return;
+            }
             if (!location || redirects <= 0) {
               reject(new Error('The connection redirected too many times or without a location.'));
               return;
@@ -428,6 +432,9 @@ export function createDiscoveredTransport(
     async http(endpoint, headers, method, body, signal) {
       signal?.throwIfAborted();
       const response = await request(endpoint, {
+        ...(new URL(endpoint).hostname === 'daypilot-cr.vercel.app'
+          ? { redirect: 'manual' as const }
+          : {}),
         method,
         signal,
         headers: {

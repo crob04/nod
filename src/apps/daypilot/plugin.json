@@ -1,0 +1,17 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "daypilot",
+  "version": "1.0.0",
+  "description": "Check today\u2019s work, decisions and blockers in DayPilot (Time Tracker Ultimate).",
+  "homepage": "https://daypilot-cr.vercel.app",
+  "license": "Apache-2.0",
+  "extensions": {
+    "io.n8n.nod": {
+      "app": "./io.n8n.nod/app.json"
+    }
+  },
+  "author": {
+    "name": "Robinson Consulting",
+    "url": "https://github.com/crob04/nod"
+  }
+}

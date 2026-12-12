@@ -1,0 +1,25 @@
+{
+  "$schema": "https://nod.n8n.io/docs/schemas/apps/v1/contract.schema.json",
+  "type": "http",
+  "source": "https://daypilot-cr.vercel.app/api/v1/openapi.json",
+  "request": {
+    "method": "GET",
+    "path": "/me"
+  },
+  "annotations": {
+    "readOnlyHint": true
+  },
+  "output": {
+    "user": {
+      "username": "fixture",
+      "timezone": "America/Chicago"
+    },
+    "token": {
+      "id": "fixture",
+      "name": "Nod",
+      "scopes": ["schedule:read", "tasks:read", "blockers:read"],
+      "expiresAt": null
+    },
+    "userOnlyActions": []
+  }
+}
