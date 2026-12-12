@@ -7,7 +7,7 @@
     "url": "https://daypilot-cr.vercel.app/api/v1",
     "authentication": ["bearer"],
     "hints": {
-      "token": "Use a dedicated Nod token with briefings:read for Today alone, or schedule:read, tasks:read and blockers:read for detailed lookups."
+      "token": "Use a dedicated Nod token with briefings:read for Today, updates:submit for reporting only, or schedule:read, tasks:read and blockers:read for detailed lookups."
     }
   },
   "prompts": ["What am I up to today?", "What is blocked and what should I do next?"],

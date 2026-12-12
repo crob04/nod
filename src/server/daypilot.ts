@@ -5,9 +5,58 @@ import { z } from 'zod';
 
 export const dayPilotBase = 'https://daypilot-cr.vercel.app/api/v1';
 const lookup =
-  /^\/(?:me|schedule\/(?:today|fit\/[\w-]+|plans\/\d{4}-\d{2}-\d{2}|sessions)|briefings\/today|blockers|projects|(?:tasks|decisions)(?:\/[\w-]+)?|operations\/[\w-]+)$/;
+  /^\/(?:me|schedule\/(?:today|fit\/[\w-]+|plans\/\d{4}-\d{2}-\d{2}|sessions)|briefings\/today|blockers|projects|(?:tasks|decisions)(?:\/[\w-]+)?|agent-updates\/[\w-]+|operations\/[\w-]+)$/;
 
 const identifier = z.string().regex(/^[a-zA-Z0-9_-]{1,160}$/);
+const safe = (s: string) =>
+  !/https?:|@|[\r\n]|dpat_|bearer |password|secret|token|api[_ -]?key|sk-|gh[pousr]_/i.test(s);
+const fact = z
+  .string()
+  .min(1)
+  .max(300)
+  .refine((s) => safe(s) && s.trim() === s);
+const ref = z
+  .string()
+  .regex(/^[A-Za-z0-9_-][A-Za-z0-9._:-]{0,119}$/)
+  .refine(safe);
+const instant = z.iso.datetime({ offset: true });
+const report = z.strictObject({
+  eventRef: ref,
+  occurredAt: instant,
+  taskId: identifier.optional(),
+  status: z.enum(['running', 'ready', 'blocked', 'failed', 'succeeded', 'cancelled']),
+  summary: fact,
+  nextActor: fact.optional(),
+  reportedAuthor: fact.optional(),
+  corrects: ref.optional(),
+  evidence: z
+    .array(
+      z.union([
+        ref,
+        z
+          .string()
+          .max(400)
+          .regex(/^https:\/\/[a-z0-9.-]+\/[a-zA-Z0-9_./-]+$/)
+          .refine((s) => safe(s.slice(8)) && URL.canParse(s)),
+      ]),
+    )
+    .max(4)
+    .optional(),
+  humanAction: z
+    .strictObject({
+      title: fact,
+      minutes: z.number().int().positive().max(1440),
+      neededBy: instant,
+    })
+    .optional(),
+});
+const recorded = z.object({
+  id: identifier,
+  eventRef: ref,
+  workRef: ref,
+  state: z.literal('recorded'),
+  receivedAt: instant,
+});
 const capture = z.strictObject({
   listId: identifier,
   title: z
@@ -42,6 +91,8 @@ export function dayPilotRequest(endpoint: string, url: string, method: string, b
   if (endpoint.replace(/\/$/, '') !== dayPilotBase || target.pathname !== '/api/v1' + path)
     throw new Error('Use the fixed DayPilot API connection.');
   if (method === 'POST' && !target.search) {
+    if (path === '/agent-updates')
+      return { kind: 'report' as const, path, body: report.parse(body) };
     if (path === '/tasks') return { kind: 'capture' as const, path, body: capture.parse(body) };
     if (path === '/schedule/proposals')
       return { kind: 'propose' as const, path, body: proposal.parse(body) };
@@ -57,7 +108,12 @@ export function dayPilotAccess(value: unknown) {
   const missing = ['schedule:read', 'tasks:read', 'blockers:read'].filter(
     (s) => !scopes.includes(s),
   );
-  if (missing.length && !scopes.includes('briefings:read'))
+  if (
+    missing.length &&
+    !['briefings:read', 'updates:submit', 'tasks:capture', 'schedule:propose'].some((s) =>
+      scopes.includes(s),
+    )
+  )
     throw new Error('Missing DayPilot access: ' + missing.join(', ') + ' or briefings:read');
   return scopes;
 }
@@ -146,6 +202,7 @@ export function dayPilotToday(body: unknown) {
 type Write = Exclude<ReturnType<typeof dayPilotRequest>, undefined | { kind: 'read' }>;
 type Receipt = {
   state:
+    | 'recorded'
     | 'uncertain'
     | 'pending'
     | 'created'
@@ -157,6 +214,7 @@ type Receipt = {
   taskId?: string;
   operationId?: string;
   decisionId?: string;
+  updateId?: string;
 };
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const taskResult = z.object({
@@ -191,30 +249,38 @@ export async function submitDayPilot(input: {
   const identity = await read('/me');
   const scopes = dayPilotAccess(identity);
   if (
-    !scopes.includes('tasks:read') ||
+    (action.kind !== 'report' && !scopes.includes('tasks:read')) ||
     (action.kind === 'propose' && !scopes.includes('schedule:read'))
   )
     throw new Error('DayPilot submission requires readback access.');
-  const scope = action.kind === 'capture' ? 'tasks:capture' : 'schedule:propose';
+  const scope =
+    action.kind === 'report'
+      ? 'updates:submit'
+      : action.kind === 'capture'
+        ? 'tasks:capture'
+        : 'schedule:propose';
   if (!scopes.includes(scope)) throw new Error('Missing DayPilot scope: ' + scope);
   const account = hash(
     z.object({ user: z.object({ username: z.string().min(1) }) }).parse(identity).user.username,
   );
   const session = action.kind === 'propose' ? action.body.sessions[0] : undefined;
-  const intent = hash(
-    action.kind === 'capture'
-      ? [
-          action.kind,
-          action.body.listId,
-          action.body.title.normalize('NFKC').replace(/\s+/g, ' ').toLowerCase(),
-        ]
-      : [
-          action.kind,
-          session?.taskId,
-          Date.parse(action.body.sessions[0].start),
-          Date.parse(action.body.sessions[0].end),
-        ],
-  );
+  const intent =
+    action.kind === 'report'
+      ? hash(['report', action.body.eventRef])
+      : hash(
+          action.kind === 'capture'
+            ? [
+                action.kind,
+                action.body.listId,
+                action.body.title.normalize('NFKC').replace(/\s+/g, ' ').toLowerCase(),
+              ]
+            : [
+                action.kind,
+                session?.taskId,
+                Date.parse(action.body.sessions[0].start),
+                Date.parse(action.body.sessions[0].end),
+              ],
+        );
   if (action.kind === 'capture') {
     let path = '/projects?limit=200';
     for (let page = 0; page < 3; page++) {
@@ -226,8 +292,11 @@ export async function submitDayPilot(input: {
         throw new Error('DayPilot project was not verified. No submission.');
       path = '/projects?limit=200&cursor=' + encodeURIComponent(projects.nextCursor);
     }
-  } else {
-    const task = action.body.sessions[0].taskId;
+  } else if (action.kind === 'propose' || action.body.taskId) {
+    const task =
+      action.kind === 'report'
+        ? identifier.parse(action.body.taskId)
+        : action.body.sessions[0].taskId;
     z.object({ id: z.literal(task), closed: z.literal(false) }).parse(await read('/tasks/' + task));
   }
   const key = randomUUID();
@@ -244,33 +313,54 @@ export async function submitDayPilot(input: {
       throw new Error(
         'Use an active saved task at its current revision for a DayPilot submission.',
       );
+    const update =
+      action.kind === 'report'
+        ? { ...action.body, origin: 'Nod', workRef: hash([owner, task.id]) }
+        : undefined;
+    const event = update
+      ? {
+          ...update,
+          eventRef: hash([update.workRef, update.eventRef]),
+          ...(update.corrects ? { corrects: hash([update.workRef, update.corrects]) } : {}),
+        }
+      : undefined;
+    const intentKey = event ? hash([event.origin, event.eventRef]) : intent;
+    const fingerprint = hash(event ?? action.body);
+    if (event) {
+      const prior = await client.query(
+        "SELECT 1 FROM daypilot_receipts WHERE owner_id=$1 AND task_id=$2 AND kind='report' AND account<>$3",
+        [owner, task.id, account],
+      );
+      if (prior.rowCount)
+        throw new Error('DayPilot reporting account changed. Reconcile before acting.');
+    }
     const added = await client.query(
       `INSERT INTO daypilot_receipts(owner_id,account,intent,operation_key,connection_id,task_id,revision,kind,arguments_hash,receipt)
     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING`,
       [
         owner,
         account,
-        intent,
+        intentKey,
         key,
         input.connectionId,
         task.id,
         task.revision,
         action.kind,
-        hash(action.body),
-        { state: 'uncertain' },
+        fingerprint,
+        { state: 'uncertain', event, eventLabel: update?.eventRef },
       ],
     );
-    if (added.rowCount) return { new: true as const, task };
+    if (added.rowCount) return { new: true as const, task, event };
     const previous = (
       await client.query<{ receipt: Receipt; arguments_hash: string }>(
         'SELECT receipt,arguments_hash FROM daypilot_receipts WHERE owner_id=$1 AND account=$2 AND intent=$3',
-        [owner, account, intent],
+        [owner, account, intentKey],
       )
     ).rows[0];
     return {
       new: false as const,
       receipt: previous.receipt,
-      changed: previous.arguments_hash !== hash(action.body),
+      changed: previous.arguments_hash !== fingerprint,
     };
   });
   if (!claim.new)
@@ -287,7 +377,15 @@ export async function submitDayPilot(input: {
     lock(async (client) => {
       await client.query(
         'UPDATE daypilot_receipts SET receipt=$3 WHERE owner_id=$1 AND operation_key=$2',
-        [owner, key, receipt],
+        [
+          owner,
+          key,
+          {
+            ...receipt,
+            event: claim.event,
+            eventLabel: action.kind === 'report' ? action.body.eventRef : undefined,
+          },
+        ],
       );
     });
   const dispatched = await lock(async (client) => {
@@ -302,7 +400,7 @@ export async function submitDayPilot(input: {
       dayPilotBase + action.path,
       { 'Idempotency-Key': key, 'X-DayPilot-Strict-Writes': '1' },
       'POST',
-      action.body,
+      claim.event ?? action.body,
       signal,
     );
     void result.catch(() => {});
@@ -311,6 +409,17 @@ export async function submitDayPilot(input: {
   const response = await dispatched.result;
   if (!('body' in response) || ![201, 202].includes(response.status))
     throw new Error('Unconfirmed DayPilot submission: ' + response.status);
+  if (claim.event) {
+    const submitted = recorded.parse(response.body);
+    if (submitted.eventRef !== claim.event.eventRef || submitted.workRef !== claim.event.workRef)
+      throw new Error('DayPilot returned a different event.');
+    await save({ state: 'pending', updateId: submitted.id });
+    const verified = recorded.parse(await read('/agent-updates/' + submitted.id));
+    if (hash(verified) !== hash(submitted)) throw new Error('DayPilot receipt changed.');
+    await save({ state: 'recorded', updateId: submitted.id });
+    return { status: 201, body: verified };
+  }
+  if (action.kind === 'report') throw new Error('Missing DayPilot event.');
   if (action.kind === 'propose') {
     const { decisionRequestId: decisionId } = decisionResult.parse(response.body);
     const receipt: Receipt = {

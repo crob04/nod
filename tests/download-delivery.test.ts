@@ -787,6 +787,7 @@ test(
           const writes: string[] = [];
           const keys = new Set<string>();
           let outcome = 'done';
+          const reports = new Map<string, Record<string, unknown>>();
           let permissions = [
             'tasks:read',
             'schedule:read',
@@ -820,6 +821,8 @@ test(
                     '/operations/O': { id: 'O', state: outcome },
                     '/decisions/D': { id: 'D', taskIds: ['T'], status: 'open', outcome: 'pending' },
                   };
+                  if (path.startsWith('/agent-updates/'))
+                    return { status: 200, body: reports.get(path) };
                   assert.ok(Object.hasOwn(records, path));
                   return { status: 200, body: records[path] };
                 }
@@ -830,6 +833,21 @@ test(
                 keys.add(headers['Idempotency-Key']);
                 writes.push(path);
                 if (outcome === 'lost') throw new Error('response lost');
+                if (path === '/agent-updates') {
+                  const event = JSON.parse(JSON.stringify(body));
+                  assert.ok(
+                    !JSON.stringify(event).includes(turnId) && !JSON.stringify(event).includes(id),
+                  );
+                  const receipt = {
+                    id: randomUUID(),
+                    state: 'recorded',
+                    receivedAt: new Date().toISOString(),
+                    eventRef: event.eventRef,
+                    workRef: event.workRef,
+                  };
+                  reports.set('/agent-updates/' + receipt.id, receipt);
+                  return { status: 201, body: receipt };
+                }
                 if (path === '/schedule/proposals')
                   return {
                     status: 202,
@@ -894,6 +912,49 @@ test(
           permissions = permissions.slice(0, 3);
           await assert.rejects(add('Blocked'), /tasks:capture/);
           assert.equal(writes.length, 4);
+          const blocked = {
+            eventRef: 'export-blocked',
+            status: 'blocked',
+            summary: 'Export blocked',
+            occurredAt: '2026-12-01T10:00:00Z',
+          };
+          const report = (body: unknown) => post('/agent-updates', body);
+          await assert.rejects(report(blocked), /updates:submit/);
+          permissions = ['updates:submit'];
+          outcome = 'done';
+          await assert.rejects(report({ ...blocked, summary: 'Bearer private' }));
+          await assert.rejects(report({ ...blocked, origin: 'Dot' }));
+          await assert.rejects(report({ ...blocked, humanAction: { title: 'Review' } }));
+          const pair = await Promise.all([report(blocked), report(blocked)]);
+          assert.match(JSON.stringify(pair), /recorded/);
+          assert.equal(reports.size, 1);
+          assert.match(
+            JSON.stringify(await report({ ...blocked, status: 'failed' })),
+            /argumentsChanged":true/,
+          );
+          const recovery = {
+            ...blocked,
+            eventRef: 'export-recovered',
+            summary: 'Export delivered',
+            status: 'succeeded',
+            occurredAt: '2026-12-01T11:00:00Z',
+          };
+          await report(recovery);
+          await report({
+            ...blocked,
+            eventRef: 'early',
+            status: 'running',
+            summary: 'Export started',
+            occurredAt: '2026-12-01T09:00:00Z',
+          });
+          assert.equal(new Set([...reports.values()].map((r) => r.workRef)).size, 1);
+          assert.equal(reports.size, 3);
+          outcome = 'lost';
+          const lost = { ...blocked, eventRef: 'lost' };
+          await assert.rejects(report(lost), /response lost/);
+          await report(lost);
+          permissions = ['briefings:read'];
+          await assert.rejects(report(recovery), /updates:submit/);
           await db.pool.query('UPDATE tasks SET steps=$1,step_index=2,now_text=$2 WHERE id=$3', [
             JSON.stringify(['Revised proposal-r2.docx', 'Saved linked deck page 3', 'Export PDF']),
             'Export failed',
@@ -910,7 +971,10 @@ test(
             await createTasks({ pool: db.pool, ownerId: 'another-owner' }).context(turn),
             undefined,
           );
-          assert.equal(writes.length, 4);
+          assert.match(JSON.stringify(checkpoint?.progress.dayPilot), /export-recovered/);
+          permissions = ['updates:submit'];
+          await report(blocked);
+          assert.equal(writes.length, 8);
           await db.pool.query("UPDATE tasks SET state='done',closed_at=now() WHERE id=$1", [id]);
         },
       );

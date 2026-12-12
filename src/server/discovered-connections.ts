@@ -66,6 +66,7 @@ type AccountRow = {
   paths: AccessPath[];
   reconnect_required: boolean;
   daypilot_briefing: boolean;
+  daypilot_scopes: string[] | null;
 };
 type ProposalRow = {
   id: string;
@@ -278,7 +279,7 @@ export async function createDiscoveredConnections(
       expires_at timestamptz NOT NULL DEFAULT now()+interval '15 minutes'
     );
     ALTER TABLE discovered_connections ADD COLUMN IF NOT EXISTS account_id uuid NOT NULL DEFAULT gen_random_uuid(),
-      ADD COLUMN IF NOT EXISTS daypilot_briefing boolean NOT NULL DEFAULT false,
+      ADD COLUMN IF NOT EXISTS daypilot_scopes text[], ADD COLUMN IF NOT EXISTS daypilot_briefing boolean NOT NULL DEFAULT false,
       ADD COLUMN IF NOT EXISTS reconnect_required boolean NOT NULL DEFAULT false,
       ADD COLUMN IF NOT EXISTS replaced_at timestamptz,
       ADD COLUMN IF NOT EXISTS display_name text;
@@ -715,7 +716,7 @@ export async function createDiscoveredConnections(
     pending: ProposalRow,
     accountName: string,
     secret: string,
-    hasBriefing = false,
+    dayScopes: string[] = [],
   ) {
     const idToSave = pending.connection_id ?? randomUUID();
     await transaction(async (client) => {
@@ -783,8 +784,8 @@ export async function createDiscoveredConnections(
       }
       if (pending.service === 'daypilot')
         await client.query(
-          'UPDATE discovered_connections SET daypilot_briefing=$3 WHERE owner_id=$1 AND id=$2',
-          [owner, idToSave, hasBriefing],
+          'UPDATE discovered_connections SET daypilot_briefing=$3,daypilot_scopes=$4 WHERE owner_id=$1 AND id=$2',
+          [owner, idToSave, dayScopes.includes('briefings:read'), dayScopes],
         );
       await options.grantVault.put(idToSave, secret, client);
       if (pending.oauth_state_hash) await options.grantVault.remove(pending.id, client);
@@ -843,7 +844,7 @@ export async function createDiscoveredConnections(
         : names.length === 1
           ? entered[names[0]]
           : JSON.stringify(entered);
-    let hasBriefing = false;
+    let dayScopes: string[] = [];
     track(pending, 'started');
     for (const path of pending.paths) {
       try {
@@ -854,7 +855,7 @@ export async function createDiscoveredConnections(
           );
           if (!tools.length) throw new Error('The server listed no tools.');
         } else if (path.kind === 'http') {
-          hasBriefing = (await verifyHttp(path, token)).includes('briefings:read');
+          dayScopes = await verifyHttp(path, token);
         } else if (path.testArgv) {
           if (!options.verifyCli) throw error('The app connection check is unavailable.', 503);
           const environment =
@@ -905,7 +906,7 @@ export async function createDiscoveredConnections(
       }
     }
     try {
-      return await save(pending, accountName, token, hasBriefing);
+      return await save(pending, accountName, token, dayScopes);
     } catch (error) {
       track(pending, 'failed', 'unknown', { step: 'save', error });
       throw error;
@@ -1510,9 +1511,13 @@ export async function createDiscoveredConnections(
                   ? {
                       ...(row.service === 'daypilot'
                         ? {
+                            grants: row.daypilot_scopes,
                             todayPath: row.daypilot_briefing
                               ? '/briefings/today'
-                              : '/schedule/today',
+                              : !row.daypilot_scopes ||
+                                  row.daypilot_scopes.includes('schedule:read')
+                                ? '/schedule/today'
+                                : null,
                           }
                         : {}),
                       readCheck: {
@@ -1651,6 +1656,18 @@ export async function createDiscoveredConnections(
           ))
       )
         throw error('Use the exact DayPilot action and body.');
+      if (day?.kind === 'read' && row.daypilot_scopes && day.path !== '/me') {
+        const scope = day.path.startsWith('/agent-updates/')
+          ? 'updates:submit'
+          : day.path.startsWith('/briefings/')
+            ? 'briefings:read'
+            : day.path.startsWith('/blockers')
+              ? 'blockers:read'
+              : /^\/(schedule|decisions)/.test(day.path)
+                ? 'schedule:read'
+                : 'tasks:read';
+        if (!row.daypilot_scopes.includes(scope)) throw error('Missing DayPilot scope: ' + scope);
+      }
       if (row.service === 'daypilot' && (!day || path.auth !== 'bearer'))
         throw error('Use the fixed DayPilot connection.');
       return { row, call: { kind: 'http' as const, path, method, url, day } };
