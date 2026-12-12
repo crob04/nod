@@ -1,3 +1,5 @@
+import { execFileSync } from 'node:child_process';
+import { resolve } from 'node:path';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -602,6 +604,66 @@ test(
           runtimes.delete(prompt);
         }
       });
+      if (native)
+        await t.test('a checked Word revision is delivered once with identical bytes', async () => {
+          const prompt = 'Apply F1 and F3 only to the proposal copy.';
+          const root = join(dataRoot, 'workspaces', (await threads.activeThread()).id);
+          await mkdir(root, { recursive: true });
+          const runtime = createAgentRuntime({
+            computer: fakeComputer(),
+            workspace: fakeWorkspace(),
+            agent: {
+              open: async (input) => ({
+                resumed: false,
+                async prompt() {
+                  execFileSync(
+                    'python3',
+                    [
+                      resolve('tests/revision-fixture.py'),
+                      resolve('src/providers/docker/nod-revise.py'),
+                    ],
+                    { cwd: root },
+                  );
+                  const receipt = await input.tools
+                    .find((tool) => tool.name === 'share_file')!
+                    .execute({ path: 'proposal-r2.docx' });
+                  const content = receipt.content[0];
+                  assert.equal(content.type, 'text');
+                  if (content.type === 'text')
+                    captured.set(
+                      input.turnId,
+                      JSON.parse(
+                        content.text.slice(
+                          content.text.indexOf('{'),
+                          content.text.lastIndexOf('}') + 1,
+                        ),
+                      ),
+                    );
+                },
+                abort() {},
+                dispose() {},
+              }),
+              dispose() {},
+            },
+          });
+          runtimes.set(prompt, runtime);
+          try {
+            const { turnId } = await threads.submitUserMessage(prompt);
+            await succeeded(turnId);
+            const file = captured.get(turnId)!;
+            const response = await app.inject({ method: 'GET', url: file.url, headers });
+            assert.equal(response.statusCode, 200);
+            assert.deepEqual(response.rawPayload, await readFile(join(root, 'proposal-r2.docx')));
+            assert.equal(
+              (await db.pool.query("SELECT id FROM artifacts WHERE name='proposal-r2.docx'"))
+                .rowCount,
+              1,
+            );
+          } finally {
+            await runtime.dispose();
+            runtimes.delete(prompt);
+          }
+        });
       const submitHeld = async (text: string) => {
         const submitted = await threads.submitUserMessage(text);
         await waitFor(() => held.has(submitted.turnId));

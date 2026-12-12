@@ -18,3 +18,5 @@ Before submission, identify any signature, certification, consent or payment. Pr
 Use the core artifact guide to check the final file. For a layout-sensitive document, render and inspect the affected pages; successful file creation does not prove usable layout. Completion needs the checked final file and, if submission was authorized, the receipt or application reference. Keep submitted and approved states separate.
 
 For government, visa or immigration applications, read [references/government-forms.md](references/government-forms.md).
+
+For a comparison, review or selective revision, read the documents-and-forms skill file `references/revision.md` before touching the source.

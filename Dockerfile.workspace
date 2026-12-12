@@ -8,6 +8,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends iptables python
 COPY src/providers/docker/workspace-video.txt /tmp/workspace-video.txt
 RUN python3 -m venv /opt/yt-dlp && /opt/yt-dlp/bin/pip install --no-cache-dir --require-hashes -r /tmp/workspace-video.txt && ln -s /opt/yt-dlp/bin/yt-dlp /usr/local/bin/yt-dlp
 COPY --chmod=555 src/providers/docker/save-video.py /usr/local/bin/save-video
+COPY --chmod=555 src/providers/docker/nod-revise.py /usr/local/bin/nod-revise
 COPY src/providers/docker/workspace-artifacts.txt /tmp/workspace-artifacts.txt
 RUN python3 -m venv --system-site-packages /opt/nod-artifacts && /opt/nod-artifacts/bin/pip install --no-cache-dir --require-hashes -r /tmp/workspace-artifacts.txt
 COPY --from=rtk --chmod=555 /opt/rtk/bin/rtk /usr/local/bin/rtk

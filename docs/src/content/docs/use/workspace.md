@@ -131,3 +131,9 @@ Files stay in the workspace for the whole conversation. Nod can come back to the
 - [Nod's browser](/use/browser/)
 - [Your data and privacy](/trust/privacy/)
 - [Sandbox and browser](/how-it-works/sandbox-and-browser/)
+
+## Review a proposal and apply selected changes
+
+Attach the proposal and brief and ask Nod to compare them. Ask for numbered findings with page or table references from both files. You can then say “Apply F1 and F3 only in a new Word copy.” Keep the same task so Nod can check the original revision. If the source changed, resolve conflicts before accepting the copy.
+
+The hosted workspace includes `nod-revise` for PDF text and scan checks and exact Word replacements. Split formatting and tracked edits may need individual inspection. Check the reported coverage, unreadable regions and any missing visual checks before using the attachment.
