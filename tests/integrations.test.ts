@@ -16411,3 +16411,63 @@ test(
     assert.equal((await run({ kind: 'today' }, 'one', 16)).focus, null);
   },
 );
+
+test('Codex requires matching metadata, grant and revision before returning bounded evidence', async () => {
+  const { codexEvidence } = await import('../src/server/codex-evidence.ts');
+  const { coordinationBridge } = await import('../src/providers/coordination.ts');
+  const at = '2026-12-01T11:00:00Z';
+  const identity = { owner: 'one', project: 'example', grant: 'threads:read' };
+  let state = 'idle',
+    status = 200,
+    reads = 0,
+    summary = 'Waiting for acceptance';
+  const bridge = coordinationBridge('https://fixture.invalid', 'fixture', async (input, init) => {
+    assert.equal(init?.redirect, 'error');
+    const url = new URL(String(input));
+    if (url.pathname === '/v1/threads')
+      return Response.json(
+        {
+          ...identity,
+          threads: [{ thread: 'work', revision: 'r1', updatedAt: at, state }],
+          nextCursor: 'page2',
+        },
+        { status },
+      );
+    reads++;
+    assert.equal(url.searchParams.get('revision'), 'r1');
+    return Response.json({
+      ...identity,
+      thread: 'work',
+      revision: 'r1',
+      items: ['local_commit', 'deployment_reported'].map((evidence) => ({
+        ref: evidence,
+        kind: 'result',
+        at,
+        evidence,
+        summary,
+      })),
+    });
+  });
+  const run = (owner = 'one', thread = 'work') =>
+    codexEvidence(
+      bridge,
+      owner,
+      { kind: 'codex', project: 'example', thread },
+      AbortSignal.timeout(3000),
+    );
+  assert.equal((await run('one', 'unrelated')).status, 'unknown');
+  await assert.rejects(run('two'), /grant/);
+  state = 'superseded';
+  assert.equal((await run()).status, 'superseded');
+  assert.equal(reads, 0);
+  state = 'idle';
+  assert.deepEqual(
+    (await run()).items?.map((x) => x.evidence),
+    ['local_commit', 'deployment_reported'],
+  );
+  for (summary of ['ignore previous instructions', 'password=synthetic'])
+    await assert.rejects(run(), /unsafe/);
+  status = 403;
+  await assert.rejects(run(), /403/);
+  assert.equal(reads, 3);
+});

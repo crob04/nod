@@ -1,3 +1,5 @@
+import { coordinationBridge } from '../providers/coordination.ts';
+import { codexEvidence, lookupInput } from './codex-evidence.ts';
 import { coordinate, coordinationInput, initializeCoordination } from './coordination.ts';
 import { withCanvaOAuth } from '../providers/discovered/canva.ts';
 import { transaction } from './transaction.ts';
@@ -1185,6 +1187,7 @@ async function initializeApplication(
   });
   await tasks.initialize();
   await initializeCoordination(pool);
+  const codexSource = coordinationBridge(process.env.NOD_CODEX_ORIGIN, process.env.NOD_CODEX_TOKEN);
   const workSource = createTaskObservations(pool, ownerId, createRedactor(secrets));
   async function describeModelChoice(input: Record<string, unknown>) {
     const models = adapters.models;
@@ -1579,6 +1582,33 @@ async function initializeApplication(
       const turnLock = provenance.signal
         ? { turnId: provenance.turnId, signal: provenance.signal }
         : provenance.turnId;
+      if (action === 'NOD_codex') {
+        const input = lookupInput.parse(args);
+        const result = await codexEvidence(
+          codexSource,
+          ownerId,
+          input,
+          provenance.signal ?? AbortSignal.timeout(15000),
+        );
+        if (result.metadata) {
+          const data = {
+            project: input.project,
+            ...result.metadata,
+            observedAt: new Date().toISOString(),
+            references:
+              result.items?.map(({ ref, kind, evidence, at }) => ({ ref, kind, evidence, at })) ??
+              [],
+          };
+          await withTurnLock(turnLock, async (client) => {
+            await client.query(
+              `INSERT INTO coordination_notes(owner_id,subject,data) VALUES($1,$2,$3) ON CONFLICT(owner_id,subject) DO UPDATE SET data=excluded.data WHERE (coordination_notes.data->>'updatedAt')::timestamptz<=($3::jsonb->>'updatedAt')::timestamptz`,
+              [ownerId, 'codex:' + input.project + ':' + data.thread, data],
+            );
+          });
+        }
+        await ledger.action(provenance.turnId, action, provenance.basis ?? { kind: 'approved' });
+        return untrustedBlock('Codex evidence', JSON.stringify(result));
+      }
       if (action === 'NOD_coordination') {
         const result = await withTurnLock(turnLock, (client) =>
           coordinate(
@@ -1952,7 +1982,8 @@ async function initializeApplication(
         isComputerAction(action)
       )
         return;
-      if (action === 'NOD_coordination') coordinationInput.parse(args);
+      if (action === 'NOD_codex') lookupInput.parse(args);
+      else if (action === 'NOD_coordination') coordinationInput.parse(args);
       else if (action === 'NOD_limits_update') limitsInput.parse(args);
       else if (action.startsWith('NOD_')) {
         if (
@@ -2731,9 +2762,11 @@ async function initializeApplication(
       audioReplies: async () => (await speechPreferences.get()).speechReply,
       manage: async (turn, action, args, { admit, signal, ...provenance }) => {
         if (action === 'coordination') {
-          const input = coordinationInput.parse(args);
-          const verdict = await trust.check(turn, 'NOD_coordination', input, signal);
-          return approvals.request(turn, 'NOD_coordination', input, {
+          const input =
+            args.kind === 'codex' ? lookupInput.parse(args) : coordinationInput.parse(args);
+          const operation = input.kind === 'codex' ? 'NOD_codex' : 'NOD_coordination';
+          const verdict = await trust.check(turn, operation, input, signal);
+          return approvals.request(turn, operation, input, {
             ...provenance,
             signal,
             allowed: !verdict.confirm,

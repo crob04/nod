@@ -148,3 +148,13 @@ Ask Nod to add a task to a specific project or propose a slot for one existing t
 Nod saves a receipt before submission. It holds repeated matching requests for reconciliation, even after reconnecting. Ask “Did that go through?” to check the task, operation or decision. If no identifier came back, check the project before creating anything else.
 
 For the daily briefing alone, a dedicated token with only `briefings:read` is enough. When this permission is present at setup, Nod offers the single Today briefing request instead of assembling a summary from separate records. The remaining review gap comes from DayPilot at the reported plan revision. Task details, scheduling options and submission checks require the corresponding additional permissions.
+
+## Codex commitments
+
+Ask about one project or thread. Nod checks metadata first and requests short, user-visible facts for a matching thread. An idle thread can still have open work. A commit alone says nothing about deployment. Nod reports unknown coverage if the producer is offline.
+
+For self-hosting, set server-only `NOD_CODEX_ORIGIN` to an HTTPS origin and `NOD_CODEX_TOKEN` to its dedicated read grant. Desktop access does not connect the server. Omit both to disconnect. The producer must check the owner and grant on every request, reject revoked credentials, exclude reasoning, transcripts and secrets, and return these JSON fields.
+
+- Both responses include `owner`, `project` and `grant` equal to `threads:read` for the grant field.
+- `GET /v1/threads?project=…` accepts optional `thread` and `cursor`. Return up to 20 `threads` with thread, revision, updatedAt and state (active, idle, cancelled or superseded), and nullable nextCursor.
+- `GET /v1/commitments?project=…&thread=…&revision=…` returns that thread and revision and up to 12 items with ref, at, kind, evidence, summary and optional GitHub commit, issue or pull link. Use decision, commitment, blocker, result, cancelled or superseded for kind. Evidence is reported, local_commit, pushed, deployment_reported or verified_acceptance. Use timestamps with offsets. Only the last observed reference metadata is saved for lookup.
