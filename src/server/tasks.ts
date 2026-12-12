@@ -750,7 +750,16 @@ export function createTasks(options: {
   async function context(turn: TurnRef) {
     const row = (
       await pool.query(
-        `SELECT t.* FROM tasks t JOIN turns u ON u.task_id=t.id AND u.owner_id=t.owner_id WHERE u.id=$1 AND t.owner_id=$2`,
+        `SELECT t.*,
+        ARRAY(SELECT jsonb_build_object('kind',r.kind,'revision',r.revision,'connectionId',r.connection_id,'result',r.receipt,'recordedAt',r.created_at)
+          FROM daypilot_receipts r WHERE r.owner_id=t.owner_id AND r.task_id=t.id ORDER BY r.created_at DESC LIMIT 12) AS daypilot,
+        ARRAY(SELECT jsonb_build_object('name',a.name,'id',a.id,'role',m.role)
+          FROM messages m JOIN turns prior ON prior.id=m.turn_id AND prior.owner_id=m.owner_id
+          CROSS JOIN LATERAL jsonb_array_elements(m.attachments) f
+          JOIN artifacts a ON a.id::text=f->>'id' AND a.owner_id=m.owner_id AND a.thread_id=m.thread_id
+          WHERE prior.task_id=t.id AND prior.owner_id=t.owner_id AND m.hidden_at IS NULL AND NOT ${withdrawnSql('m')}
+          ORDER BY m.created_at DESC LIMIT 12) AS files
+        FROM tasks t JOIN turns u ON u.task_id=t.id AND u.owner_id=t.owner_id WHERE u.id=$1 AND t.owner_id=$2`,
         [turn.turnId, ownerId],
       )
     ).rows[0];
@@ -759,6 +768,14 @@ export function createTasks(options: {
       id: row.id,
       title: row.title,
       brief: row.brief,
+      progress: {
+        now: row.now_text,
+        steps: row.steps,
+        stepIndex: row.step_index,
+        waitingFor: row.waiting_for,
+        files: row.files,
+        dayPilot: row.daypilot,
+      },
       doneWhen: row.done_when,
       revision: row.revision,
       messageId: row.message_id,

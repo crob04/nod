@@ -86,6 +86,7 @@ test(
     let publicationQueryFailures = 0;
     const held = new Map<string, RuntimeContext>();
     const release = new Map<string, () => void>();
+    let scripted: RuntimeContext['integration'] | undefined;
     const runtimes = new Map<string, ReturnType<typeof createAgentRuntime>>();
     const publications = new Map<
       string,
@@ -418,6 +419,7 @@ test(
           assert.ok(runtime, 'A turn must use its assigned synthetic runtime.');
           return runtime.runTurn({
             ...context,
+            integration: scripted ?? context.integration,
             background: true,
             reply(...args) {
               const operation = context.reply(...args);
@@ -606,9 +608,51 @@ test(
       });
       if (native)
         await t.test('a checked Word revision is delivered once with identical bytes', async () => {
-          const prompt = 'Apply F1 and F3 only to the proposal copy.';
+          const prompt =
+            'Apply F1 and F3 in a copy, update slide 3 of the linked deck, export PDF and propose 20 minutes for existing task T.';
           const root = join(dataRoot, 'workspaces', (await threads.activeThread()).id);
           await mkdir(root, { recursive: true });
+          const prices = [700, 700, 700, 700, 700];
+          const calls: string[] = [];
+          const savedLink = 'https://www.canva.com/design/linked/edit';
+          const { dayPilotRequest, dayPilotBase } = await import('../src/server/daypilot.ts');
+          scripted = async (action, args) => {
+            if (action === 'CONNECTED_MCP_CALL') {
+              const { tool, input } = args;
+              calls.push(String(tool));
+              if (tool === 'commit') {
+                assert.deepEqual(input, {
+                  design: 'linked',
+                  page: 3,
+                  element: 'price',
+                  old: 700,
+                  value: 750,
+                });
+                prices[2] = 750;
+              } else {
+                assert.deepEqual(input, { design: 'linked' });
+                if (tool === 'export') {
+                  execFileSync('python3', [resolve('tests/deck-fixture.py')], {
+                    cwd: root,
+                    input: JSON.stringify(prices),
+                  });
+                  return { workspaceFile: 'deck.pdf' };
+                }
+                assert.equal(tool, 'read');
+              }
+              return { prices: [...prices], editUrl: savedLink };
+            }
+            assert.equal(action, 'CONNECTED_HTTP');
+            const plan = dayPilotRequest(
+              dayPilotBase,
+              dayPilotBase + args.path,
+              String(args.method),
+              args.body,
+            );
+            assert.equal(plan?.kind, 'propose');
+            calls.push('propose');
+            return { status: 202, body: { decisionId: 'D', state: 'awaiting_user_review' } };
+          };
           const runtime = createAgentRuntime({
             computer: fakeComputer(),
             workspace: fakeWorkspace(),
@@ -639,6 +683,50 @@ test(
                         ),
                       ),
                     );
+                  const apps = input.tools.find((tool) => tool.name === 'apps')!;
+                  const design = async (tool: string, fields = {}) =>
+                    apps.execute({
+                      action: 'CONNECTED_MCP_CALL',
+                      args: { tool, input: { design: 'linked', ...fields } },
+                    });
+                  const initial = await design('read');
+                  assert.ok(JSON.stringify(initial.content).includes(savedLink));
+                  await design('commit', { page: 3, element: 'price', old: 700, value: 750 });
+                  assert.match(JSON.stringify((await design('read')).content), /750/);
+                  await design('export');
+                  const pdf = await readFile(join(root, 'deck.pdf'));
+                  assert.match(pdf.subarray(0, 5).toString(), /^%PDF-/);
+                  const info = execFileSync('pdfinfo', [join(root, 'deck.pdf')]).toString();
+                  assert.match(info, /Pages:\s+5/);
+                  const exported = await input.tools
+                    .find((tool) => tool.name === 'share_file')!
+                    .execute({ path: 'deck.pdf' });
+                  const block = exported.content[0];
+                  if (block.type !== 'text') throw new Error('Expected delivery receipt.');
+                  const file: Artifact = JSON.parse(
+                    block.text.slice(block.text.indexOf('{'), block.text.lastIndexOf('}') + 1),
+                  );
+                  assert.deepEqual(
+                    (await app.inject({ method: 'GET', url: file.url, headers })).rawPayload,
+                    pdf,
+                  );
+                  const proposed = await apps.execute({
+                    action: 'CONNECTED_HTTP',
+                    args: {
+                      method: 'POST',
+                      path: '/schedule/proposals',
+                      body: {
+                        sessions: [
+                          {
+                            taskId: 'T',
+                            start: '2026-12-15T09:00:00-06:00',
+                            end: '2026-12-15T09:20:00-06:00',
+                          },
+                        ],
+                      },
+                    },
+                  });
+                  assert.match(JSON.stringify(proposed.content), /awaiting_user_review/);
                 },
                 abort() {},
                 dispose() {},
@@ -659,7 +747,10 @@ test(
                 .rowCount,
               1,
             );
+            assert.deepEqual(prices, [700, 700, 750, 700, 700]);
+            assert.deepEqual(calls, ['read', 'commit', 'read', 'export', 'propose']);
           } finally {
+            scripted = undefined;
             await runtime.dispose();
             runtimes.delete(prompt);
           }
@@ -802,6 +893,23 @@ test(
           );
           permissions = permissions.slice(0, 3);
           await assert.rejects(add('Blocked'), /tasks:capture/);
+          assert.equal(writes.length, 4);
+          await db.pool.query('UPDATE tasks SET steps=$1,step_index=2,now_text=$2 WHERE id=$3', [
+            JSON.stringify(['Revised proposal-r2.docx', 'Saved linked deck page 3', 'Export PDF']),
+            'Export failed',
+            id,
+          ]);
+          const reopened = createTasks({ pool: db.pool, ownerId });
+          const checkpoint = await reopened.context(turn);
+          assert.equal(checkpoint?.progress.stepIndex, 2);
+          assert.equal(checkpoint?.progress.steps[2], 'Export PDF');
+          assert.match(JSON.stringify(checkpoint?.progress.dayPilot), /"decisionId":"D"/);
+          assert.match(JSON.stringify(checkpoint?.progress.dayPilot), /uncertain/);
+          assert.doesNotMatch(JSON.stringify(checkpoint), /rotated-grant|operation_key/);
+          assert.equal(
+            await createTasks({ pool: db.pool, ownerId: 'another-owner' }).context(turn),
+            undefined,
+          );
           assert.equal(writes.length, 4);
           await db.pool.query("UPDATE tasks SET state='done',closed_at=now() WHERE id=$1", [id]);
         },

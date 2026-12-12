@@ -169,3 +169,9 @@ To change a task, tell Nod in [chat](/use/chat/).
 - [Chat with Nod](/use/chat/)
 - [Schedules and background work](/use/schedules/)
 - [Approvals and the trust check](/trust/approvals/)
+
+## Continue after an interruption
+
+Ask “What’s still waiting?” to check the saved steps, recent files and DayPilot submissions. Nod can use the last 12 task attachment references and 12 submission receipts when it reopens the task. These show what happened earlier. A current status still needs a fresh check.
+
+If a design was saved but its PDF export failed, ask “Finish the export from the saved design.” Nod should check the saved revision and skip completed edits. A proposal that needs your decision stays in DayPilot. If a task ID is missing, the proposed time stays a draft.

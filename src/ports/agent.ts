@@ -186,6 +186,20 @@ export interface RuntimeContext {
     id: string;
     title: string;
     brief: string;
+    progress?: {
+      now: string;
+      steps: string[];
+      stepIndex: number;
+      waitingFor: import('../shared/contracts.ts').TaskWait[];
+      files: { name: string; id: string; role: string }[];
+      dayPilot: {
+        kind: string;
+        revision: number;
+        connectionId: string;
+        result: unknown;
+        recordedAt: string;
+      }[];
+    };
     doneWhen: string;
     revision: number;
     messageId?: string | null;
