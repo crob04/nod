@@ -775,6 +775,14 @@ export function createTasks(options: {
         result text NOT NULL DEFAULT '', created_at timestamptz NOT NULL DEFAULT now(),
         updated_at timestamptz NOT NULL DEFAULT now(), closed_at timestamptz
       );
+      CREATE TABLE IF NOT EXISTS daypilot_receipts (
+        owner_id text NOT NULL, account text NOT NULL, intent text NOT NULL,
+        operation_key uuid UNIQUE NOT NULL, connection_id uuid NOT NULL,
+        task_id uuid NOT NULL, revision integer NOT NULL, kind text NOT NULL,
+        arguments_hash text NOT NULL, receipt jsonb NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(owner_id,account,intent)
+      );
+      CREATE INDEX IF NOT EXISTS daypilot_task ON daypilot_receipts(owner_id,task_id);
       ALTER TABLE tasks ADD COLUMN IF NOT EXISTS session_id uuid;
       ALTER TABLE tasks ADD COLUMN IF NOT EXISTS source_message_id uuid REFERENCES messages(id);
       ALTER TABLE tasks ADD COLUMN IF NOT EXISTS message_id uuid REFERENCES messages(id);

@@ -16236,3 +16236,22 @@ test('remote Canva layouts keep linked design edits and export outcomes separate
       assert.equal(writes, 1);
     });
 });
+
+test('DayPilot refuses broad writes, unsafe links, spoofed email sources and missing time offsets', async () => {
+  const { dayPilotRequest, dayPilotBase } = await import('../src/server/daypilot.ts');
+  const post = (path: string, body: unknown) =>
+    dayPilotRequest(dayPilotBase, dayPilotBase + path, 'POST', body);
+  for (const extra of [
+    { source: { kind: 'email' } },
+    { links: [{ url: 'https://example.com/private?download=true' }] },
+    { headers: { override: 'yes' } },
+  ])
+    assert.throws(() => post('/tasks', { title: 'Review', listId: 'P', ...extra }));
+  for (const start of ['2026-12-15T09:00:00', '2026-12-15T09:30:00Z'])
+    assert.throws(() =>
+      post('/schedule/proposals', {
+        sessions: [{ taskId: 'T', start, end: '2026-12-15T09:20:00Z' }],
+      }),
+    );
+  assert.throws(() => post('/decisions/1/approve', {}));
+});

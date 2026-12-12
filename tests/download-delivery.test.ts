@@ -670,6 +670,143 @@ test(
         return submitted;
       };
       await t.test(
+        'saved work reconciles DayPilot submissions across concurrent attempts and rotation',
+        async (test) => {
+          const { turnId } = await submitHeld('Held DayPilot workflow');
+          const turn = { turnId, threadId: held.get(turnId)!.threadId };
+          test.after(() => release.get(turnId)!());
+          const id = randomUUID(),
+            connectionId = randomUUID(),
+            pathId = randomUUID();
+          await db.pool.query(
+            "INSERT INTO tasks(id,owner_id,turn_id,title,done_when,now_text) VALUES($1,$2,$3,'Deck','Review decision','Checking')",
+            [id, ownerId, turnId],
+          );
+          await db.pool.query('UPDATE turns SET task_id=$1 WHERE id=$2', [id, turnId]);
+          const { createDiscoveredConnections } =
+            await import('../src/server/discovered-connections.ts');
+          const { createAppGrantVault } = await import('../src/server/vault-app-grants.ts');
+          const { createDiscoveredOAuth } = await import('../src/providers/discovered/oauth.ts');
+          const { appAccessPath, bundledApps } = await import('../src/server/app-catalog.ts');
+          const key = Buffer.alloc(32, 7);
+          const grantVault = await createAppGrantVault(db.pool, {
+            ownerId,
+            keyStore: { id: 'fixture', configured: true, getKey: async () => key },
+          });
+          const writes: string[] = [];
+          const keys = new Set<string>();
+          let outcome = 'done';
+          let permissions = [
+            'tasks:read',
+            'schedule:read',
+            'blockers:read',
+            'tasks:capture',
+            'schedule:propose',
+          ];
+          const connections = await createDiscoveredConnections(db.pool, {
+            ownerId,
+            baseUrl: 'http://localhost:4310',
+            grantVault,
+            turnLock: threads.withTurnLock,
+            oauth: createDiscoveredOAuth(),
+            transport: {
+              listTools: forbidden,
+              callTool: forbidden,
+              validateEndpoint: forbidden,
+              async http(url, headers, method, body) {
+                const path = new URL(url).pathname.slice(7);
+                if (method === 'GET') {
+                  const records: Record<string, unknown> = {
+                    '/me': { user: { username: 'owner' }, token: { scopes: permissions } },
+                    '/projects': { data: [{ id: 'P' }], nextCursor: null },
+                    '/tasks/T': {
+                      id: 'T',
+                      closed: false,
+                      title: outcome === 'pending' ? 'Delayed' : 'Review deck',
+                      list: { id: 'P' },
+                      sync: { pending: outcome === 'pending' },
+                    },
+                    '/operations/O': { id: 'O', state: outcome },
+                    '/decisions/D': { id: 'D', taskIds: ['T'] },
+                  };
+                  assert.ok(Object.hasOwn(records, path));
+                  return { status: 200, body: records[path] };
+                }
+                assert.equal(method, 'POST');
+                assert.equal(headers['X-DayPilot-Strict-Writes'], '1');
+                assert.match(headers['Idempotency-Key'], /^[\da-f-]{36}$/);
+                assert.ok(!keys.has(headers['Idempotency-Key']));
+                keys.add(headers['Idempotency-Key']);
+                writes.push(path);
+                if (outcome === 'lost') throw new Error('response lost');
+                if (path === '/schedule/proposals')
+                  return {
+                    status: 202,
+                    body: { decisionRequestId: 'D', state: 'awaiting_user_review' },
+                  };
+                assert.equal(path, '/tasks');
+                assert.ok(!JSON.stringify(body).includes('source'));
+                return {
+                  status: outcome === 'pending' ? 202 : 201,
+                  body: { task: { id: 'T' }, operationId: 'O', vikunjaWrite: outcome },
+                };
+              },
+            },
+          });
+          await db.pool.query(
+            "INSERT INTO discovered_connections(id,owner_id,service,name,account_name,paths) VALUES($1,$2,'daypilot','DayPilot','Fixture',$3)",
+            [
+              connectionId,
+              ownerId,
+              JSON.stringify([{ ...appAccessPath(bundledApps.get('daypilot')!), id: pathId }]),
+            ],
+          );
+          await grantVault.put(connectionId, 'synthetic-grant');
+          const post = async (path: string, body: unknown, signal?: AbortSignal) =>
+            connections.execute(
+              'CONNECTED_HTTP',
+              { connectionId, pathId, path, method: 'POST', body },
+              turn,
+              signal,
+              await connections.binding(connectionId),
+            );
+          const add = (title: string) => post('/tasks', { title, listId: 'P' });
+          const capture = await Promise.all([add('Review deck'), add('Review deck')]);
+          assert.match(JSON.stringify(capture), /"state":"created"/);
+          const propose = () =>
+            post('/schedule/proposals', {
+              sessions: [
+                {
+                  taskId: 'T',
+                  start: '2026-12-15T09:00:00-06:00',
+                  end: '2026-12-15T09:20:00-06:00',
+                },
+              ],
+            });
+          assert.match(JSON.stringify(await propose()), /awaiting_user_review/);
+          await grantVault.put(connectionId, 'rotated-grant');
+          await db.pool.query(
+            'UPDATE discovered_connections SET account_id=gen_random_uuid() WHERE id=$1',
+            [connectionId],
+          );
+          await add('Review deck');
+          await propose();
+          assert.deepEqual(writes, ['/tasks', '/schedule/proposals']);
+          outcome = 'pending';
+          assert.match(JSON.stringify(await add('Delayed')), /"state":"pending"/);
+          outcome = 'lost';
+          await assert.rejects(add('Interrupted'), /response lost/);
+          assert.match(JSON.stringify(await add('Interrupted')), /uncertain/);
+          await assert.rejects(
+            post('/tasks', { listId: 'P', title: 'Stopped' }, AbortSignal.abort()),
+          );
+          permissions = permissions.slice(0, 3);
+          await assert.rejects(add('Blocked'), /tasks:capture/);
+          assert.equal(writes.length, 4);
+          await db.pool.query("UPDATE tasks SET state='done',closed_at=now() WHERE id=$1", [id]);
+        },
+      );
+      await t.test(
         'Stop completes while a workspace file publication is still reading',
         async (t) => {
           for (const mode of ['reply', 'share_file'])

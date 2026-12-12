@@ -6035,3 +6035,14 @@ test(
     }
   },
 );
+
+test('a read verdict cannot authorize task capture, a proposal or a grouped design commit', async () => {
+  const { trustBasis } = await import('../src/server/trust-basis.ts');
+  for (const action of [
+    { name: 'CONNECTED_HTTP', arguments: { method: 'POST', path: '/tasks' } },
+    { name: 'CONNECTED_HTTP', arguments: { method: 'POST', path: '/schedule/proposals' } },
+    { name: 'CONNECTED_MCP_CALL', arguments: { tool: 'design', input: { operation: 'commit' } } },
+  ]) {
+    assert.equal(trustBasis({ run: true, because: 'read' }, { action }), undefined);
+  }
+});

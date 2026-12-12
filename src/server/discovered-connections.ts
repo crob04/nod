@@ -1,4 +1,4 @@
-import { dayPilotAccess, dayPilotRequest, dayPilotToday } from './daypilot.ts';
+import { submitDayPilot, dayPilotAccess, dayPilotRequest, dayPilotToday } from './daypilot.ts';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { bundledApps, appAccessPath, type BundledApp } from './app-catalog.ts';
 import { appRequestUrl, appRequestHeaders } from './app-requests.ts';
@@ -190,6 +190,7 @@ export async function createDiscoveredConnections(
   pool: Pool,
   options: {
     ownerId: string;
+    turnLock?: typeof import('./thread.ts').withTurnLock;
     apps?: ReadonlyMap<string, BundledApp>;
     analytics?: CaptureAnalytics;
     analyticsConsent?: () => { enabled: boolean; revision?: string };
@@ -781,7 +782,7 @@ export async function createDiscoveredConnections(
     if (!path.testPath) throw error('The API path needs a read test.');
     const url = target(path, path.testPath);
     const day = dayPilotRequest(path.endpoint, url, path.testMethod ?? 'GET', path.testBody);
-    if (day && (day.path !== '/me' || new URL(url).search))
+    if (day && (day.kind !== 'read' || day.path !== '/me' || new URL(url).search))
       throw error('Test DayPilot with GET /me.');
     const response = await via(path).transport.http(
       url,
@@ -1614,6 +1615,16 @@ export async function createDiscoveredConnections(
       const method = z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']).parse(args.method);
       const url = target(path, z.string().parse(args.path));
       const day = dayPilotRequest(path.endpoint, url, method, args.body);
+      if (
+        day &&
+        day.kind !== 'read' &&
+        (args.path !== day.path ||
+          row.service !== 'daypilot' ||
+          Object.keys(args).some(
+            (k) => !['path', 'connectionId', 'pathId', 'method', 'body'].includes(k),
+          ))
+      )
+        throw error('Use the exact DayPilot action and body.');
       if (row.service === 'daypilot' && (!day || path.auth !== 'bearer'))
         throw error('Use the fixed DayPilot connection.');
       return { row, call: { kind: 'http' as const, path, method, url, day } };
@@ -1704,6 +1715,7 @@ export async function createDiscoveredConnections(
     signal?: AbortSignal,
     expectedBinding?: string,
   ) {
+    args = structuredClone(args);
     const { row, call } = await selected(action, args).catch((cause: unknown) => {
       throw Object.assign(cause instanceof Error ? cause : new Error(String(cause)), {
         notRun: true,
@@ -1741,6 +1753,26 @@ export async function createDiscoveredConnections(
           secrets.push(...Object.values(environment));
           let result: unknown;
           if (call.kind === 'http') {
+            if (call.day && call.day.kind !== 'read') {
+              const lock = options.turnLock;
+              if (!turn || !lock || !expectedBinding || row.service !== 'daypilot')
+                throw error('DayPilot writes require an approved bound task.');
+              const auth = headers(call.path, token);
+              return hide(
+                await submitDayPilot({
+                  owner,
+                  action: call.day,
+                  connectionId: row.id,
+                  turnId: turn.turnId,
+                  signal,
+                  lock: (operation) =>
+                    lock(signal ? { turnId: turn.turnId, signal } : turn.turnId, operation),
+                  check: (client) => assertBinding(row, expectedBinding, client),
+                  request: (url, extra, method, body, stop) =>
+                    options.transport.http(url, { ...auth, ...extra }, method, body, stop),
+                }),
+              );
+            }
             const response = await via(call.path).transport.http(
               call.url,
               headers(call.path, token),

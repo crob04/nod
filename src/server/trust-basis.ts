@@ -127,6 +127,13 @@ export function trustBasis(
   ].includes(action?.name ?? '');
   const command = action?.arguments?.command;
   const requiresQuote =
+    (action?.name === 'CONNECTED_HTTP' &&
+      action.arguments?.method === 'POST' &&
+      /^\/?(?:tasks|schedule\/proposals)$/.test(String(action.arguments.path))) ||
+    (action?.name === 'CONNECTED_MCP_CALL' &&
+      /commit|perform-edit|edit-design/i.test(
+        String(action.arguments?.tool) + ' ' + JSON.stringify(action.arguments?.input),
+      )) ||
     settings ||
     ['NOD_sign_in', 'NOD_browser_session', 'NOD_vault_allow'].includes(action?.name ?? '') ||
     opensContent(action?.name) ||
