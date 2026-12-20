@@ -19,7 +19,7 @@ export function createTaskObservations(
       const change = (
         await (client ?? pool).query(
           `SELECT jsonb_agg(jsonb_build_array(
-            t.id,t.title,t.done_when,t.state,t.result,t.waiting_for,t.next_check,
+            t.id,t.title,t.done_when,t.state,t.result,t.waiting_for,t.next_check,t.bot_id,
             COALESCE((SELECT r.status FROM turns r WHERE r.owner_id=t.owner_id AND r.session_id=t.session_id AND r.status='running'),u.status),
             EXISTS(SELECT 1 FROM turns n WHERE n.owner_id=u.owner_id AND n.thread_id=u.thread_id
               AND n.session_id=u.session_id AND n.parent_turn_id=u.id)
@@ -62,6 +62,7 @@ export function createTaskObservations(
       const rows = (
         await pool.query(
           `SELECT t.id,t.title,t.done_when,t.now_text,t.state,t.result,t.waiting_for,t.next_check,t.updated_at,
+          (SELECT name FROM bots b WHERE b.owner_id=t.owner_id AND b.id=t.bot_id) AS specialist,
           ${taskStatusSelect},
           (extract(epoch FROM t.updated_at)*1000000)::bigint AS position
           FROM tasks t LEFT JOIN turns u ON u.id=t.turn_id AND u.owner_id=t.owner_id

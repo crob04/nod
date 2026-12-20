@@ -207,6 +207,15 @@ export function AppAccountManager({
                     {identity.secondary && (
                       <span className="compact-account-email">{identity.secondary}</span>
                     )}
+                    {account.grantedScopes && (
+                      <div className="app-granted-scopes">
+                        {account.grantName && <span>{account.grantName}</span>}
+                        <span>{account.grantedScopes.join(', ')}</span>
+                        {account.checkedAt && (
+                          <span>Verified {new Date(account.checkedAt).toLocaleString()}</span>
+                        )}
+                      </div>
+                    )}
                     <span
                       className="app-account-status"
                       data-attention={Boolean(issue) || undefined}

@@ -1128,7 +1128,7 @@ export function createTasks(options: {
       await pool.query(
         `SELECT t.*,
         (SELECT jsonb_build_object('assignment',c.payload,'state',c.state,'relay',c.relay,'receipt',c.receipt-'key'-'owner') FROM coordination_assignments c WHERE c.owner_id=t.owner_id AND c.task_id=t.id) AS assignment,
-        ARRAY(SELECT jsonb_build_object('kind',r.kind,'revision',r.revision,'connectionId',r.connection_id,'result',r.receipt,'recordedAt',r.created_at)
+        ARRAY(SELECT jsonb_build_object('kind',r.kind,'revision',r.revision,'connectionId',r.connection_id,'result',r.receipt-'grant'-'payload'-'responsibleBot'-'coordinatorId','recordedAt',r.created_at)
           FROM daypilot_receipts r WHERE r.owner_id=t.owner_id AND r.task_id=t.id ORDER BY r.created_at DESC LIMIT 12) AS daypilot,
         ARRAY(SELECT jsonb_build_object('name',a.name,'id',a.id,'role',m.role,'groupId',a.artifact_group_id,'version',a.artifact_version)
           FROM messages m JOIN turns prior ON prior.id=m.turn_id AND prior.owner_id=m.owner_id

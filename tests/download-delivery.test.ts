@@ -918,6 +918,10 @@ test(
           const keys = new Set<string>();
           let outcome = 'done';
           const reports = new Map<string, Record<string, unknown>>();
+          const events: Record<string, unknown>[] = [];
+          let tokenId = 'grant-1';
+          let receiptAllowed = true;
+          let mappedTask: string | null = null;
           let permissions = [
             'tasks:read',
             'schedule:read',
@@ -939,7 +943,23 @@ test(
                 const path = new URL(url).pathname.slice(7);
                 if (method === 'GET') {
                   const records: Record<string, unknown> = {
-                    '/me': { user: { username: 'owner' }, token: { scopes: permissions } },
+                    '/me': {
+                      user: { username: 'owner', timezone: 'America/Chicago' },
+                      token: {
+                        id: tokenId,
+                        name: 'n8n NOD',
+                        scopes: permissions,
+                        expiresAt: null,
+                      },
+                      userOnlyActions: [],
+                    },
+                    '/schedule/fit/T': {
+                      taskId: 'T',
+                      remainingMinutes: 20,
+                      options: [],
+                      reason: null,
+                      alternative: null,
+                    },
                     '/projects': { data: [{ id: 'P' }], nextCursor: null },
                     '/tasks/T': {
                       id: 'T',
@@ -952,7 +972,60 @@ test(
                     '/decisions/D': { id: 'D', taskIds: ['T'], status: 'open', outcome: 'pending' },
                   };
                   if (path.startsWith('/agent-updates/'))
-                    return { status: 200, body: reports.get(path) };
+                    return receiptAllowed
+                      ? { status: 200, body: reports.get(path) }
+                      : {
+                          status: 403,
+                          body: {
+                            error: {
+                              code: 'forbidden',
+                              message: 'Receipt belongs to another grant',
+                            },
+                          },
+                        };
+                  if (path === '/briefings/today') {
+                    const latest = events.at(-1);
+                    assert.ok(latest);
+                    return {
+                      status: 200,
+                      body: {
+                        date: '2026-12-01',
+                        timezone: 'America/Chicago',
+                        asOf: '2026-12-01T19:00:00Z',
+                        since: '2026-11-30T06:00:00Z',
+                        todayUrl: 'https://daypilot-cr.vercel.app/today',
+                        planId: null,
+                        planRevision: null,
+                        planStatus: 'not_generated',
+                        freshness: {
+                          plan: { generatedAt: null, stale: true },
+                          calendar: { state: 'not_configured', lastSuccessfulSync: null },
+                          vikunja: { state: 'healthy', lastSuccessfulSync: '2026-12-01T18:00:00Z' },
+                        },
+                        reports: [
+                          {
+                            ...latest,
+                            workId: 'W',
+                            taskId: mappedTask,
+                            author: 'n8n NOD',
+                            attribution: 'authenticated',
+                            relays: [],
+                            reportedAt: '2026-12-01T18:00:00Z',
+                            additionalMinutes: 0,
+                          },
+                        ],
+                        progress: { today: [], yesterday: [] },
+                        sources: [],
+                        commitments: [],
+                        current: null,
+                        next: null,
+                        blockers: [],
+                        decisions: [],
+                        actions: [],
+                        remainingMinutes: 0,
+                      },
+                    };
+                  }
                   assert.ok(Object.hasOwn(records, path));
                   return { status: 200, body: records[path] };
                 }
@@ -965,6 +1038,7 @@ test(
                 if (outcome === 'lost') throw new Error('response lost');
                 if (path === '/agent-updates') {
                   const event = JSON.parse(JSON.stringify(body));
+                  events.push(event);
                   assert.ok(
                     !JSON.stringify(event).includes(turnId) && !JSON.stringify(event).includes(id),
                   );
@@ -1062,6 +1136,88 @@ test(
             JSON.stringify(await report({ ...blocked, status: 'failed' })),
             /argumentsChanged":true/,
           );
+          const original = events[0]!;
+          const parentId = randomUUID();
+          await db.pool.query(
+            "INSERT INTO tasks(id,owner_id,turn_id,title,done_when,now_text) VALUES($1,$2,$3,'Combined result','Relay child','Reviewing')",
+            [parentId, ownerId, turnId],
+          );
+          await db.pool.query('UPDATE tasks SET coordinator_id=$2 WHERE id=$1', [id, parentId]);
+          await db.pool.query('UPDATE turns SET task_id=$2 WHERE id=$1', [turnId, parentId]);
+          const relay = {
+            ...blocked,
+            relay: { workRef: original.workRef, eventRef: original.eventRef },
+          };
+          const beforeRelay = writes.length;
+          assert.match(JSON.stringify(await report(relay)), /recorded/);
+          await assert.rejects(report({ ...relay, summary: 'Changed event' }), /differs/);
+          assert.equal(writes.length, beforeRelay);
+          await db.pool.query('UPDATE turns SET task_id=$2 WHERE id=$1', [turnId, id]);
+          await db.pool.query('UPDATE tasks SET coordinator_id=NULL WHERE id=$1', [id]);
+          permissions = ['updates:submit', 'briefings:read'];
+          mappedTask = 'T';
+          const { createHash } = await import('node:crypto');
+          const accountHash = createHash('sha256').update(JSON.stringify('owner')).digest('hex');
+          await db.pool.query(
+            'UPDATE discovered_connections SET daypilot_account=$2,daypilot_scopes=$3 WHERE id=$1',
+            [connectionId, accountHash, permissions],
+          );
+          const briefing = await connections.execute(
+            'CONNECTED_HTTP',
+            { connectionId, pathId, method: 'GET', path: '/briefings/today' },
+            turn,
+          );
+          assert.match(JSON.stringify(briefing), /"taskId":"T"/);
+          assert.equal(
+            (
+              await db.pool.query(
+                "SELECT receipt->>'linkedTaskId' AS id FROM daypilot_receipts WHERE task_id=$1 AND kind='report'",
+                [id],
+              )
+            ).rows[0].id,
+            'T',
+          );
+          tokenId = 'replacement-grant';
+          receiptAllowed = false;
+          const corrected = {
+            ...blocked,
+            eventRef: 'export-recovered',
+            status: 'succeeded',
+            summary: 'Export delivered',
+            occurredAt: '2026-12-01T11:00:00Z',
+            corrects: 'export-blocked',
+          };
+          await assert.rejects(report(corrected), /403.*forbidden/);
+          assert.equal(writes.length, beforeRelay);
+          receiptAllowed = true;
+          assert.match(JSON.stringify(await report(corrected)), /recorded/);
+          assert.equal(events.length, 2);
+          assert.equal(events[1]!.workRef, original.workRef);
+          assert.equal(events[1]!.corrects, original.eventRef);
+          assert.equal(events[1]!.taskId, 'T');
+          assert.equal(writes.length, beforeRelay + 1);
+          permissions = ['tasks:capture'];
+          await db.pool.query('UPDATE discovered_connections SET daypilot_scopes=$2 WHERE id=$1', [
+            connectionId,
+            permissions,
+          ]);
+          assert.match(JSON.stringify(await add('Capture with narrow grant')), /created/);
+          assert.match(
+            JSON.stringify(
+              await connections.execute(
+                'CONNECTED_HTTP',
+                { connectionId, pathId, method: 'GET', path: '/operations/O' },
+                turn,
+              ),
+            ),
+            /done/,
+          );
+          assert.equal(writes.length, beforeRelay + 2);
+          permissions = ['updates:submit'];
+          await db.pool.query('UPDATE discovered_connections SET daypilot_scopes=$2 WHERE id=$1', [
+            connectionId,
+            permissions,
+          ]);
           const { assignment, assignmentInput } = await import('../src/server/assignments.ts');
           const { coordinationBridge } = await import('../src/providers/coordination.ts');
           const scope = { project: 'demo', workRef: 'export' };
@@ -1212,7 +1368,7 @@ test(
           assert.match(JSON.stringify(checkpoint?.progress.dayPilot), /export-recovered/);
           permissions = ['updates:submit'];
           await report(blocked);
-          assert.equal(writes.length, 8);
+          assert.equal(writes.length, 9);
           await db.pool.query("UPDATE tasks SET state='done',closed_at=now() WHERE id=$1", [id]);
         },
       );

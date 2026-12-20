@@ -140,13 +140,13 @@ Nod changes your apps only as far as you ask. Ask what needs a reply and it tell
 
 Give Nod `updates:submit` to report saved task outcomes to Today. This works by itself and grants no planning access. Nod checks each receipt and keeps uncertain attempts with the task. A report can flag a blocker or request your review with a known duration and deadline. It leaves your tasks and calendar unchanged. Correct an earlier result with a new event. A recorded claim still needs independent evidence of completion.
 
-Connect DayPilot (formerly Time Tracker Ultimate) in Apps. Enter a dedicated Nod bearer token in private setup with `schedule:read`, `tasks:read` and `blockers:read`. Nod checks access with `GET /me`.
+Connect DayPilot (formerly Time Tracker Ultimate) in Apps. Enter a dedicated `n8n NOD` bearer token in private setup. For the daily workflow choose `briefings:read` and `updates:submit`; add individual task, schedule and blocker permissions only for the follow-up actions you want. Nod checks the grant with `GET /me`.
 
 Ask “What am I up to today?” for the next action in your plan’s timezone, decisions and blockers. Check the freshness time and any missing pages. Compare with [Today](https://daypilot-cr.vercel.app/today). A draft can overlap approved time. Neither tells you how long you actually worked. Looking up the plan leaves your schedule and calendar alone.
 
 ### Capture work or propose time
 
-Ask Nod to add a task to a specific project or propose a slot for one existing task. These actions require a saved Nod task and the corresponding DayPilot grant, `tasks:capture` or `schedule:propose`. Connecting for reads does not grant either. A proposal awaits your review in DayPilot.
+Ask Nod to add a task to a specific project or propose a slot for one existing task. These actions require a saved Nod task and the corresponding DayPilot grant, `tasks:capture` or `schedule:propose`. Connecting for reads does not grant either. A proposal awaits your review in DayPilot. When you link an agent outcome to a task on Today, the next requested briefing can recover that existing link. Local specialists use separate saved tasks for separate deliverables, and Nod keeps their original report receipt when relaying an outcome.
 
 Nod saves a receipt before submission. It holds repeated matching requests for reconciliation, even after reconnecting. Ask “Did that go through?” to check the task, operation or decision. If no identifier came back, check the project before creating anything else.
 

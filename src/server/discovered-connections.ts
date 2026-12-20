@@ -1,5 +1,8 @@
 import {
   dayPilotBriefing,
+  bindDayPilotReports,
+  reconcileDayPilotRead,
+  dayPilotIdentity,
   submitDayPilot,
   dayPilotAccess,
   dayPilotRequest,
@@ -70,6 +73,9 @@ type AccountRow = {
   reconnect_required: boolean;
   daypilot_briefing: boolean;
   daypilot_scopes: string[] | null;
+  daypilot_account: string | null;
+  daypilot_checked_at: Date | null;
+  daypilot_token_name: string | null;
 };
 type ProposalRow = {
   id: string;
@@ -288,6 +294,7 @@ export async function createDiscoveredConnections(
     );
     ALTER TABLE discovered_connections ADD COLUMN IF NOT EXISTS account_id uuid NOT NULL DEFAULT gen_random_uuid(),
       ADD COLUMN IF NOT EXISTS daypilot_scopes text[], ADD COLUMN IF NOT EXISTS daypilot_briefing boolean NOT NULL DEFAULT false,
+      ADD COLUMN IF NOT EXISTS daypilot_account text, ADD COLUMN IF NOT EXISTS daypilot_checked_at timestamptz, ADD COLUMN IF NOT EXISTS daypilot_token_name text,
       ADD COLUMN IF NOT EXISTS reconnect_required boolean NOT NULL DEFAULT false,
       ADD COLUMN IF NOT EXISTS replaced_at timestamptz,
       ADD COLUMN IF NOT EXISTS display_name text;
@@ -337,13 +344,22 @@ export async function createDiscoveredConnections(
         ? { canRename: true }
         : {}),
       status: row.reconnect_required ? 'disconnected' : 'connected',
-      ...(row.reconnect_required ? { canReconnect: true } : {}),
+      ...(row.reconnect_required || row.service === 'daypilot' ? { canReconnect: true } : {}),
       connectionId: row.id,
       accountId: row.account_id,
       accountName: row.account_name,
       triggersEnabled: false,
       supportsTriggers: false,
       description: row.paths.map((path) => path.kind.toUpperCase()).join(' · '),
+      ...(row.service === 'daypilot' && row.daypilot_scopes
+        ? {
+            grantedScopes: row.daypilot_scopes,
+            ...(row.daypilot_token_name ? { grantName: row.daypilot_token_name } : {}),
+          }
+        : {}),
+      ...(row.daypilot_checked_at
+        ? { checkedAt: new Date(row.daypilot_checked_at).toISOString() }
+        : {}),
       accessPaths: row.paths.map((path) => ({
         id: path.id,
         kind: path.kind,
@@ -737,7 +753,7 @@ export async function createDiscoveredConnections(
     pending: ProposalRow,
     accountName: string,
     secret: string,
-    dayScopes: string[] = [],
+    dayIdentity?: z.infer<typeof dayPilotIdentity>,
   ) {
     const idToSave = pending.connection_id ?? randomUUID();
     await transaction(async (client) => {
@@ -803,11 +819,23 @@ export async function createDiscoveredConnections(
           ],
         );
       }
-      if (pending.service === 'daypilot')
+      if (pending.service === 'daypilot' && dayIdentity) {
+        const dayScopes = dayPilotAccess(dayIdentity);
+        const account = createHash('sha256')
+          .update(JSON.stringify(dayIdentity.user.username))
+          .digest('hex');
         await client.query(
-          'UPDATE discovered_connections SET daypilot_briefing=$3,daypilot_scopes=$4 WHERE owner_id=$1 AND id=$2',
-          [owner, idToSave, dayScopes.includes('briefings:read'), dayScopes],
+          'UPDATE discovered_connections SET daypilot_briefing=$3,daypilot_scopes=$4,daypilot_account=$5,daypilot_checked_at=now(),daypilot_token_name=$6 WHERE owner_id=$1 AND id=$2',
+          [
+            owner,
+            idToSave,
+            dayScopes.includes('briefings:read'),
+            dayScopes,
+            account,
+            dayIdentity.token.name,
+          ],
         );
+      }
       await options.grantVault.put(idToSave, secret, client);
       if (pending.oauth_state_hash) await options.grantVault.remove(pending.id, client);
     }, pool);
@@ -837,7 +865,10 @@ export async function createDiscoveredConnections(
         ),
         { status: response.status },
       );
-    return day ? dayPilotAccess('body' in response ? response.body : null) : [];
+    if (!day) return undefined;
+    const identity = dayPilotIdentity.parse('body' in response ? response.body : null);
+    dayPilotAccess(identity);
+    return identity;
   }
   async function complete(id: string, input: unknown) {
     const { token: entered, accountName } = z
@@ -865,7 +896,7 @@ export async function createDiscoveredConnections(
         : names.length === 1
           ? entered[names[0]]
           : JSON.stringify(entered);
-    let dayScopes: string[] = [];
+    let dayIdentity: z.infer<typeof dayPilotIdentity> | undefined;
     track(pending, 'started');
     for (const path of pending.paths) {
       try {
@@ -876,7 +907,7 @@ export async function createDiscoveredConnections(
           );
           if (!tools.length) throw new Error('The server listed no tools.');
         } else if (path.kind === 'http') {
-          dayScopes = await verifyHttp(path, token);
+          dayIdentity = await verifyHttp(path, token);
         } else if (path.testArgv) {
           if (!options.verifyCli) throw error('The app connection check is unavailable.', 503);
           const environment =
@@ -927,7 +958,7 @@ export async function createDiscoveredConnections(
       }
     }
     try {
-      return await save(pending, accountName, token, dayScopes);
+      return await save(pending, accountName, token, dayIdentity);
     } catch (error) {
       track(pending, 'failed', 'unknown', { step: 'save', error });
       throw error;
@@ -1534,6 +1565,8 @@ export async function createDiscoveredConnections(
                       ...(row.service === 'daypilot'
                         ? {
                             grants: row.daypilot_scopes,
+                            lastVerifiedAt: row.daypilot_checked_at,
+                            tokenName: row.daypilot_token_name,
                             todayPath: row.daypilot_briefing
                               ? '/briefings/today'
                               : !row.daypilot_scopes ||
@@ -1688,7 +1721,12 @@ export async function createDiscoveredConnections(
               : /^\/(schedule|decisions)/.test(day.path)
                 ? 'schedule:read'
                 : 'tasks:read';
-        if (!row.daypilot_scopes.includes(scope)) throw error('Missing DayPilot scope: ' + scope);
+        if (
+          day.path !== '/integrations/status' &&
+          !row.daypilot_scopes.includes(scope) &&
+          !(day.path.startsWith('/operations/') && row.daypilot_scopes.includes('tasks:capture'))
+        )
+          throw error('Missing DayPilot scope: ' + scope);
       }
       if (row.service === 'daypilot' && (!day || path.auth !== 'bearer'))
         throw error('Use the fixed DayPilot connection.');
@@ -1849,14 +1887,67 @@ export async function createDiscoveredConnections(
               call.method === 'GET' ? undefined : args.body,
               signal,
             );
-            result =
-              call.day?.path === '/briefings/today' && response.status === 200 && 'body' in response
-                ? { ...response, body: dayPilotBriefing(response.body) }
-                : call.day?.path === '/schedule/today' &&
-                    response.status === 200 &&
-                    'body' in response
-                  ? { ...response, body: dayPilotToday(response.body) }
-                  : response;
+            if (
+              turn &&
+              options.turnLock &&
+              row.daypilot_account &&
+              call.day?.kind === 'read' &&
+              response.status === 200 &&
+              'body' in response &&
+              /^\/(agent-updates|operations|decisions)\/[^/]+$/.test(call.day.path)
+            ) {
+              const fenceToken = runningTurnFence(turn.turnId);
+              await options.turnLock(
+                signal ? { turnId: turn.turnId, signal, fenceToken } : turn.turnId,
+                async (client) => {
+                  await assertBinding(row, expectedBinding, client);
+                  await reconcileDayPilotRead(
+                    client,
+                    owner,
+                    row.id,
+                    row.daypilot_account!,
+                    call.day!.path,
+                    response.body,
+                  );
+                },
+              );
+            }
+            if (
+              call.day?.path === '/briefings/today' &&
+              response.status === 200 &&
+              'body' in response
+            ) {
+              const brief = dayPilotBriefing(response.body);
+              if (turn && options.turnLock && row.daypilot_account) {
+                const fenceToken = runningTurnFence(turn.turnId);
+                await options.turnLock(
+                  signal ? { turnId: turn.turnId, signal, fenceToken } : turn.turnId,
+                  async (client) => {
+                    await assertBinding(row, expectedBinding, client);
+                    await bindDayPilotReports(
+                      client,
+                      owner,
+                      row.id,
+                      row.daypilot_account!,
+                      brief.briefing,
+                    );
+                    await client.query(
+                      'UPDATE discovered_connections SET daypilot_checked_at=now() WHERE owner_id=$1 AND id=$2',
+                      [owner, row.id],
+                    );
+                  },
+                );
+              }
+              result = { ...response, body: brief };
+            } else if (
+              call.day?.path === '/schedule/today' &&
+              response.status === 200 &&
+              'body' in response
+            ) {
+              result = { ...response, body: dayPilotToday(response.body) };
+            } else {
+              result = response;
+            }
           } else if (call.kind === 'cli') {
             if (!turn || !options.runCli) throw error('CLI connections are unavailable.', 503);
             result = await options.runCli(
@@ -1894,9 +1985,27 @@ export async function createDiscoveredConnections(
           : path.kind === 'cli'
             ? 'The connected CLI command failed'
             : 'The connected MCP request failed';
+      const status = Number(Object(cause).status);
+      if (row.service === 'daypilot' && status === 401 && turn && options.turnLock) {
+        await options.turnLock(
+          signal
+            ? { turnId: turn.turnId, signal, fenceToken: runningTurnFence(turn.turnId) }
+            : turn.turnId,
+          async (client) => {
+            await assertBinding(row, expectedBinding, client);
+            await client.query(
+              'UPDATE discovered_connections SET reconnect_required=true WHERE owner_id=$1 AND id=$2',
+              [owner, row.id],
+            );
+          },
+        );
+      }
+
       throw error(
         `${message}: ${String(hide(cause instanceof Error ? cause.message : String(cause)))}`,
-        502,
+        row.service === 'daypilot' && Number.isInteger(status) && status >= 400 && status <= 599
+          ? status
+          : 502,
       );
     }
   }

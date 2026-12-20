@@ -8,3 +8,6 @@ src/server/trust-jev-model.json
 src/web/lib/clay
 docs/src/scripts/nod-avatars
 docs/src/data/nod-placement.json
+
+# Published DayPilot OpenAPI contract, retained byte-for-byte.
+tests/fixtures/daypilot-openapi.json

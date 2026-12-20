@@ -16912,7 +16912,11 @@ test('DayPilot bounds reads and keeps plan groups, stale state and offset-specif
   ])
     assert.throws(() => read(path));
   assert.throws(() => read('/tasks', 'DELETE'));
-  assert.throws(() => dayPilotAccess({ token: { scopes: ['tasks:read'] } }), /schedule:read/);
+  assert.deepEqual(dayPilotAccess({ token: { scopes: ['tasks:read'] } }), ['tasks:read']);
+  assert.throws(
+    () => dayPilotAccess({ token: { scopes: ['calendar:read'] } }),
+    /Missing DayPilot access/,
+  );
   const plan = {
     date: '2026-11-01',
     timezone: 'America/Chicago',
@@ -17107,12 +17111,76 @@ test('DayPilot refuses broad writes, unsafe links, spoofed email sources and mis
   assert.throws(() => post('/decisions/1/approve', {}));
 });
 
+const briefingFixture = () => ({
+  date: '2026-12-12',
+  timezone: 'America/Chicago',
+  asOf: '2026-12-12T18:00:00Z',
+  since: '2026-12-11T06:00:00Z',
+  todayUrl: 'https://daypilot-cr.vercel.app/today',
+  planId: 'plan',
+  planRevision: 1,
+  planStatus: 'approved',
+  freshness: {
+    plan: { generatedAt: '2026-12-12T16:00:00Z', stale: false },
+    calendar: { state: 'stale', lastSuccessfulSync: null },
+    vikunja: { state: 'healthy', lastSuccessfulSync: '2026-12-12T17:00:00Z' },
+  },
+  reports: [],
+  progress: { today: [], yesterday: [] },
+  sources: [{ name: 'n8n NOD', connected: true, canRead: true, lastReport: null }],
+  commitments: [],
+  current: null,
+  next: null,
+  actions: [],
+  remainingMinutes: 15,
+  blockers: [],
+  decisions: [],
+});
+
+test('DayPilot validates all published briefing fields and preserves unavailable sources', async () => {
+  const { dayPilotBriefing, dayPilotBriefingSchema } = await import('../src/server/daypilot.ts');
+  const fixture = JSON.parse(
+    await readFile(new URL('./fixtures/daypilot-openapi.json', import.meta.url), 'utf8'),
+  );
+  const source =
+    fixture.paths['/briefings/today'].get.responses['200'].content['application/json'].schema;
+  const { z } = await import('zod');
+  const current = z.toJSONSchema(dayPilotBriefingSchema);
+  const visit = (expected: Record<string, unknown>, actual: Record<string, unknown>) => {
+    const fields = expected.properties as Record<string, Record<string, unknown>> | undefined;
+    if (fields) {
+      const actualFields = actual.properties as Record<string, Record<string, unknown>>;
+      assert.deepEqual(Object.keys(actualFields).sort(), Object.keys(fields).sort());
+      assert.deepEqual(
+        [...((expected.required as string[]) ?? [])].sort(),
+        [...((actual.required as string[]) ?? [])].sort(),
+      );
+      for (const name of Object.keys(fields)) visit(fields[name], actualFields[name]);
+    }
+    if (expected.items && actual.items)
+      visit(expected.items as Record<string, unknown>, actual.items as Record<string, unknown>);
+    if (expected.enum) assert.deepEqual(actual.enum, expected.enum);
+    if (Array.isArray(expected.anyOf) && Array.isArray(actual.anyOf)) {
+      const object = expected.anyOf.find((value) => value.type === 'object');
+      const local = actual.anyOf.find((value) => value.type === 'object');
+      if (object && local) visit(object, local);
+    }
+  };
+  visit(source, current);
+  const brief = briefingFixture();
+  assert.equal(dayPilotBriefing(brief).briefing.freshness.calendar.state, 'stale');
+  assert.throws(() => dayPilotBriefing({ ...brief, planStatus: 'completed' }));
+  assert.throws(() => dayPilotBriefing({ ...brief, progress: undefined }));
+  assert.throws(() => dayPilotBriefing({ ...brief, since: '2026-12-13T00:00:00Z' }));
+});
+
 test('DayPilot briefing-only access uses Today gaps without counting drafts twice', async () => {
   const { dayPilotAccess, dayPilotBriefing, dayPilotRequest, dayPilotBase } =
     await import('../src/server/daypilot.ts');
   assert.deepEqual(dayPilotAccess({ token: { scopes: ['briefings:read'] } }), ['briefings:read']);
   for (const gap of [35, 15]) {
     const today = {
+      ...briefingFixture(),
       date: '2026-12-12',
       timezone: 'America/Chicago',
       asOf: '2026-12-12T18:00:00Z',
@@ -17123,9 +17191,23 @@ test('DayPilot briefing-only access uses Today gaps without counting drafts twic
         start: '2026-12-12T19:00:00Z',
         end: '2026-12-12T19:20:00Z',
         state: 'approved',
+        taskId: 'T',
+        publication: null,
+        conflict: false,
       },
       actions: [
-        { taskId: 'T', approvedMinutes: 35 - gap, draftMinutes: 10, remainingMinutes: gap },
+        {
+          taskId: 'T',
+          title: 'Review deck',
+          cutoff: '2026-12-13T00:00:00Z',
+          fullEstimateMinutes: 45,
+          neededMinutes: 35,
+          approvedMinutes: 35 - gap,
+          draftMinutes: 10,
+          remainingMinutes: gap,
+          options: [],
+          reason: null,
+        },
       ],
       remainingMinutes: gap,
       blockers: [],
@@ -17166,17 +17248,29 @@ test(
           assert.equal(request.headers.get('Authorization'), 'Bearer ' + fixture);
           requests.push(request.url);
           if (request.url.endsWith('/me'))
-            return Response.json({ token: { scopes: ['briefings:read'] } });
+            return Response.json({
+              user: { username: 'fixture', timezone: 'America/Chicago' },
+              token: { id: 'grant', name: 'n8n NOD', scopes: ['briefings:read'], expiresAt: null },
+              userOnlyActions: [],
+            });
           assert.equal(request.url, 'https://daypilot-cr.vercel.app/api/v1/briefings/today');
           return Response.json({
+            ...briefingFixture(),
             date: '2026-12-12',
             asOf: '2026-12-12T17:00:00Z',
             timezone: 'America/Chicago',
             planRevision: 3,
             current: null,
             next: null,
-            blockers: [{ id: 'B' }],
-            decisions: [{ id: 'D' }],
+            blockers: [{ taskId: 'B', title: 'Blocked', reason: 'Waiting', nextActor: 'owner' }],
+            decisions: [
+              {
+                id: 'D',
+                kind: 'review',
+                taskIds: ['B'],
+                url: 'https://daypilot-cr.vercel.app/today',
+              },
+            ],
             actions: [],
             remainingMinutes: 15,
           });
