@@ -107,7 +107,7 @@ export async function assignment(
     signal.throwIfAborted();
     const row = (
       await client.query<{ id: string; revision: number }>(
-        `SELECT t.id,t.revision FROM tasks t JOIN turns u ON u.owner_id=t.owner_id AND u.task_id=t.id WHERE t.owner_id=$1 AND u.id=$2 AND t.state='open' AND t.revision=u.task_revision AND NOT u.proactive FOR SHARE OF t`,
+        `SELECT t.id,t.revision FROM tasks t JOIN turns u ON u.owner_id=t.owner_id AND u.task_id=t.id WHERE t.owner_id=$1 AND u.id=$2 AND t.state='open' AND t.revision=u.task_revision AND t.bot_id IS NOT DISTINCT FROM u.bot_id AND NOT u.proactive FOR SHARE OF t`,
         [owner, turnId],
       )
     ).rows[0];
@@ -165,10 +165,12 @@ export async function assignment(
   };
   const reconcile = async (row: Row) =>
     verify(await bridge.read('receipt', { project, workRef, key: row.operation_key }, signal), row);
-  if (input.kind === 'receipt' || (input.kind === 'assign' && saved.state !== 'private'))
+  if (input.kind === 'receipt')
     return saved && saved.state !== 'private'
       ? reconcile(saved)
       : { state: saved ? 'private' : 'unknown' };
+  if (input.kind === 'assign' && saved.state !== 'private')
+    return saved.receipt ? publicResult(saved.receipt) : { state: 'uncertain', reconcile: true };
   const parsed = eligibility.safeParse(await bridge.read('capacity', { project, workRef }, signal));
   if (
     !parsed.success ||

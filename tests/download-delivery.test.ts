@@ -1264,6 +1264,15 @@ test(
             deliveries = 0,
             sequence = 1,
             operation = '';
+          let deliveryStarted!: () => void;
+          let releaseDelivery!: () => void;
+          const started = new Promise<void>((resolve) => {
+            deliveryStarted = resolve;
+          });
+          const deliveryGate = new Promise<void>((resolve) => {
+            releaseDelivery = resolve;
+          });
+          let receiptReads = 0;
           const receiver = coordinationBridge(
             'https://receiver.invalid',
             'fixture',
@@ -1289,10 +1298,13 @@ test(
                 });
               if (init?.method === 'POST') {
                 deliveries++;
+                deliveryStarted();
+                await deliveryGate;
                 operation = new Headers(init.headers).get('Idempotency-Key')!;
                 assert.equal(JSON.parse(String(init.body)).relay, 'Dot');
                 throw new Error('Acknowledgement lost');
               }
+              receiptReads++;
               return Response.json({
                 ...scope,
                 owner: ownerId,
@@ -1328,8 +1340,17 @@ test(
           await assert.rejects(delegate({ ...order, agent: 'unknown' }), /Conflicting/);
           await assert.rejects(delegate(order, AbortSignal.abort()));
           assert.equal(deliveries, 0);
-          await Promise.all([delegate(order), delegate(order)]);
+          const pending = delegate(order);
+          await started;
+          try {
+            assert.match(JSON.stringify(await delegate(order)), /uncertain/);
+            assert.equal(receiptReads, 0);
+          } finally {
+            releaseDelivery();
+          }
+          await pending;
           assert.equal(deliveries, 1);
+          assert.equal(receiptReads, 1);
           sequence = 2;
           assert.match(JSON.stringify(await delegate({ ...scope, kind: 'receipt' })), /verified/);
           assert.equal(deliveries, 1);
