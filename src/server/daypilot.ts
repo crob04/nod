@@ -553,7 +553,14 @@ export async function submitDayPilot(input: {
       id: z.literal(task),
       closed: action.kind === 'propose' ? z.literal(false) : z.boolean(),
     }).parse(await read('/tasks/' + task));
-    if (action.kind === 'propose') await read('/schedule/fit/' + task);
+    if (action.kind === 'propose')
+      z.object({
+        taskId: z.literal(task),
+        remainingMinutes: z.number().nullable(),
+        options: z.array(window).max(2),
+        reason: nullableText,
+        alternative: nullableText,
+      }).parse(await read('/schedule/fit/' + task));
   }
   const previousReport =
     action.kind === 'report' && !action.body.relay

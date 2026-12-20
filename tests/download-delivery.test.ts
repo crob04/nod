@@ -922,6 +922,8 @@ test(
           let tokenId = 'grant-1';
           let receiptAllowed = true;
           let mappedTask: string | null = null;
+          let decisionOutcome = 'pending';
+          let publication = 'pending';
           let permissions = [
             'tasks:read',
             'schedule:read',
@@ -969,7 +971,14 @@ test(
                       sync: { pending: outcome === 'pending' },
                     },
                     '/operations/O': { id: 'O', state: outcome },
-                    '/decisions/D': { id: 'D', taskIds: ['T'], status: 'open', outcome: 'pending' },
+                    '/decisions/D': {
+                      id: 'D',
+                      taskIds: ['T'],
+                      status: decisionOutcome === 'pending' ? 'open' : 'closed',
+                      outcome: decisionOutcome,
+                      sessionIds: ['S'],
+                      sessions: [{ id: 'S', state: 'approved', publication }],
+                    },
                   };
                   if (path.startsWith('/agent-updates/'))
                     return receiptAllowed
@@ -1154,7 +1163,7 @@ test(
           assert.equal(writes.length, beforeRelay);
           await db.pool.query('UPDATE turns SET task_id=$2 WHERE id=$1', [turnId, id]);
           await db.pool.query('UPDATE tasks SET coordinator_id=NULL WHERE id=$1', [id]);
-          permissions = ['updates:submit', 'briefings:read'];
+          permissions = ['updates:submit', 'briefings:read', 'schedule:read'];
           mappedTask = 'T';
           const { createHash } = await import('node:crypto');
           const accountHash = createHash('sha256').update(JSON.stringify('owner')).digest('hex');
@@ -1195,6 +1204,23 @@ test(
           assert.equal(events[1]!.workRef, original.workRef);
           assert.equal(events[1]!.corrects, original.eventRef);
           assert.equal(events[1]!.taskId, 'T');
+          assert.equal(writes.length, beforeRelay + 1);
+          decisionOutcome = 'accepted';
+          const decisionRead = () =>
+            connections.execute(
+              'CONNECTED_HTTP',
+              { connectionId, pathId, method: 'GET', path: '/decisions/D' },
+              turn,
+            );
+          assert.match(JSON.stringify(await decisionRead()), /"publication":"pending"/);
+          publication = 'published';
+          assert.match(JSON.stringify(await decisionRead()), /"publication":"published"/);
+          const savedDecision = await db.pool.query(
+            "SELECT receipt FROM daypilot_receipts WHERE task_id=$1 AND kind='propose'",
+            [id],
+          );
+          assert.equal(savedDecision.rows[0].receipt.state, 'accepted');
+          assert.equal(savedDecision.rows[0].receipt.sessions[0].publication, 'published');
           assert.equal(writes.length, beforeRelay + 1);
           permissions = ['tasks:capture'];
           await db.pool.query('UPDATE discovered_connections SET daypilot_scopes=$2 WHERE id=$1', [

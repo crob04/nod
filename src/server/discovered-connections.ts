@@ -9,7 +9,6 @@ import {
   dayPilotToday,
 } from './daypilot.ts';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { runningTurnFence } from './thread.ts';
 import { bundledApps, appAccessPath, type BundledApp } from './app-catalog.ts';
 import { appRequestUrl, appRequestHeaders } from './app-requests.ts';
 import { appEnvironmentNameSchema, appDefinitionSchema } from '../shared/app-definitions.ts';
@@ -208,6 +207,7 @@ export async function createDiscoveredConnections(
   options: {
     ownerId: string;
     turnLock?: typeof import('./thread.ts').withTurnLock;
+    turnFence?: (turnId: string) => number | undefined;
     apps?: ReadonlyMap<string, BundledApp>;
     analytics?: CaptureAnalytics;
     analyticsConsent?: () => { enabled: boolean; revision?: string };
@@ -1861,7 +1861,7 @@ export async function createDiscoveredConnections(
               if (!turn || !lock || !expectedBinding || row.service !== 'daypilot')
                 throw error('DayPilot writes require an approved bound task.');
               const auth = headers(call.path, token);
-              const fenceToken = runningTurnFence(turn.turnId);
+              const fenceToken = options.turnFence?.(turn.turnId);
               return hide(
                 await submitDayPilot({
                   owner,
@@ -1896,7 +1896,7 @@ export async function createDiscoveredConnections(
               'body' in response &&
               /^\/(agent-updates|operations|decisions)\/[^/]+$/.test(call.day.path)
             ) {
-              const fenceToken = runningTurnFence(turn.turnId);
+              const fenceToken = options.turnFence?.(turn.turnId);
               await options.turnLock(
                 signal ? { turnId: turn.turnId, signal, fenceToken } : turn.turnId,
                 async (client) => {
@@ -1919,7 +1919,7 @@ export async function createDiscoveredConnections(
             ) {
               const brief = dayPilotBriefing(response.body);
               if (turn && options.turnLock && row.daypilot_account) {
-                const fenceToken = runningTurnFence(turn.turnId);
+                const fenceToken = options.turnFence?.(turn.turnId);
                 await options.turnLock(
                   signal ? { turnId: turn.turnId, signal, fenceToken } : turn.turnId,
                   async (client) => {
@@ -1989,7 +1989,7 @@ export async function createDiscoveredConnections(
       if (row.service === 'daypilot' && status === 401 && turn && options.turnLock) {
         await options.turnLock(
           signal
-            ? { turnId: turn.turnId, signal, fenceToken: runningTurnFence(turn.turnId) }
+            ? { turnId: turn.turnId, signal, fenceToken: options.turnFence?.(turn.turnId) }
             : turn.turnId,
           async (client) => {
             await assertBinding(row, expectedBinding, client);

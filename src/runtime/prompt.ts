@@ -488,6 +488,8 @@ function requestParts(
               : task.assigned
                 ? untrustedBlock('assignment brief', task.brief)
                 : task.brief,
+          progress:
+            task.progress && untrustedBlock('saved task progress', JSON.stringify(task.progress)),
           untrustedResults:
             task.untrustedResults &&
             untrustedBlock('assignment reports', JSON.stringify(task.untrustedResults)),

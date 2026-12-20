@@ -1628,6 +1628,7 @@ async function initializeApplication(
       : undefined;
   const discovered = await createDiscoveredConnections(pool, {
     turnLock: withTurnLock,
+    turnFence: runningTurnFence,
     analytics: captureAnalytics,
     analyticsConsent,
     ownerId,
