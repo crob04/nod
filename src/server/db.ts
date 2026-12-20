@@ -117,6 +117,7 @@ export async function initializeDatabase() {
     CREATE INDEX IF NOT EXISTS turns_session_queue ON turns(session_id,status);
     CREATE INDEX IF NOT EXISTS turns_owner_session_time ON turns(owner_id,session_id,created_at DESC,id DESC);
     CREATE INDEX IF NOT EXISTS turns_owner_thread_time ON turns(owner_id,thread_id,created_at DESC,id DESC);
+    CREATE INDEX IF NOT EXISTS turns_owner_message ON turns(owner_id,message_id) WHERE message_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS turns_owner_parent ON turns(owner_id,parent_turn_id) WHERE parent_turn_id IS NOT NULL;
     CREATE UNIQUE INDEX IF NOT EXISTS turns_owner_source ON turns(owner_id,source_id) WHERE source_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS turns_thread_queue ON turns(thread_id,status,created_at,id);
