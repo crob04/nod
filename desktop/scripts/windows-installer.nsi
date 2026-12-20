@@ -1,6 +1,7 @@
 Unicode true
 !include "MUI2.nsh"
 !include "x64.nsh"
+!include "FileFunc.nsh"
 Name "Nod"
 OutFile "${OUTPUT}"
 InstallDir "$LOCALAPPDATA\Programs\nod"
@@ -15,6 +16,8 @@ AutoCloseWindow true
 !define MUI_ICON "${ICON}"
 !define MUI_UNICON "${ICON}"
 !define MUI_ABORTWARNING
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE CheckInstallDirectory
+!insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
@@ -22,22 +25,60 @@ AutoCloseWindow true
 
 Function .onInit
   ${IfNot} ${IsNativeAMD64}
-    MessageBox MB_ICONSTOP "Nod needs Windows 11 on an x64 computer." /SD IDOK
+    MessageBox MB_ICONSTOP "Sorry, Nod requires Windows 11 on an Intel or AMD x64 computer. Windows on Arm is not supported." /SD IDOK
     SetErrorLevel 1
     Abort
   ${EndIf}
   ReadRegStr $0 HKLM "Software\Microsoft\Windows NT\CurrentVersion" "CurrentBuildNumber"
   ${If} $0 < 22000
-    MessageBox MB_ICONSTOP "Nod needs Windows 11 or later." /SD IDOK
+    MessageBox MB_ICONSTOP "Sorry, Nod requires Windows 11 or later." /SD IDOK
     SetErrorLevel 1
     Abort
   ${EndIf}
 FunctionEnd
 
 Function .onInstSuccess
+  IfRebootFlag 0 launch
+    IfSilent 0 restart_question
+      SetErrorLevel 3010
+      Goto installed
+    restart_question:
+    MessageBox MB_YESNO|MB_ICONQUESTION "Nod is installed. Restart your PC now to finish installing WSL?$\r$\n$\r$\nNod's browser and workspace start after the restart. Until then, you can already chat with Nod." IDNO launch
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\RunOnce" "Nod" '"$INSTDIR\nod.exe"'
+    Reboot
+  launch:
   IfSilent installed
   Exec '"$INSTDIR\nod.exe"'
   installed:
+FunctionEnd
+
+Function .onRebootFailed
+  Exec '"$INSTDIR\nod.exe"'
+FunctionEnd
+
+Function InstallWsl
+  IfSilent 0 wsl_check
+    ${GetParameters} $0
+    ClearErrors
+    ${GetOptions} $0 "/WSL" $1
+    IfErrors wsl_done
+  wsl_check:
+  nsExec::Exec `"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "$$p=Start-Process -FilePath (Join-Path $$env:SYSTEMROOT 'System32\wsl.exe') -ArgumentList '--status' -WindowStyle Hidden -PassThru; $$null=$$p.Handle; if (-not $$p.WaitForExit(15000)) { exit 0 }; exit $$p.ExitCode"`
+  Pop $0
+  StrCmp $0 "error" wsl_done
+  StrCmp $0 "0" wsl_done
+  MessageBox MB_YESNO|MB_ICONQUESTION "Nod runs its private browser and workspace in Windows Subsystem for Linux (WSL), which isn't on this PC yet.$\r$\n$\r$\nInstall it now? Windows asks for administrator approval, and you restart your PC afterwards." /SD IDYES IDNO wsl_done
+  DetailPrint "Installing Windows Subsystem for Linux..."
+  nsExec::Exec `"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "$$ErrorActionPreference='Stop'; try { $$p=Start-Process -FilePath (Join-Path $$env:SYSTEMROOT 'System32\wsl.exe') -ArgumentList '--install','--no-distribution','--web-download' -Verb RunAs -Wait -PassThru } catch { exit 1223 }; exit $$p.ExitCode"`
+  Pop $0
+  StrCmp $0 "0" 0 wsl_done
+  SetRebootFlag true
+  CreateDirectory "$APPDATA\nod"
+  FileOpen $1 "$APPDATA\nod\wsl-installer.json" w
+  FileWrite $1 '{"trigger":"installer"}'
+  FileClose $1
+  wsl_done:
+  ClearErrors
 FunctionEnd
 
 Function CheckInstallDirectory
@@ -57,11 +98,8 @@ Function CheckInstallDirectory
   directory_empty:
     FindClose $0
   directory_ready:
+    SetErrorLevel 0
     ClearErrors
-FunctionEnd
-
-Function .onVerifyInstDir
-  Call CheckInstallDirectory
 FunctionEnd
 
 !macro CLOSE_NOD UN
@@ -95,6 +133,9 @@ Function ${UN}CloseNod
     StrCpy $1 1
     Goto nod_check
   nod_closed:
+  System::Call 'Kernel32::SetEnvironmentVariable(t "NOD_INSTALL_DIR", t "$INSTDIR")i'
+  nsExec::Exec `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "Get-CimInstance Win32_Process -Filter 'Name=''postgres.exe''' | Where-Object { $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith($$env:NOD_INSTALL_DIR + '\', 'OrdinalIgnoreCase') } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"`
+  Pop $0
   ClearErrors
 FunctionEnd
 !macroend
@@ -123,8 +164,36 @@ Section "nod"
       SetErrorLevel 1
       Abort
   resources_moved:
+  ClearErrors
   File /r "${APP_DIR}\*"
+  IfErrors install_failed
+  IfFileExists "$INSTDIR\resources\engine\src\shared\app-pages.json" 0 install_failed
+  IfFileExists "$INSTDIR\resources\engine\postgres\bin\initdb.exe" 0 install_failed
+  IfFileExists "$INSTDIR\resources\engine\postgres\bin\postgres.exe" 0 install_failed
+  IfFileExists "$INSTDIR\resources\engine\postgres\bin\pg_ctl.exe" 0 install_failed
+  IfFileExists "$INSTDIR\resources\engine\postgres\bin\libpq.dll" 0 install_failed
+  IfFileExists "$INSTDIR\resources\engine\postgres\bin\libintl-9.dll" 0 install_failed
+  IfFileExists "$INSTDIR\resources\engine\postgres\bin\libiconv-2.dll" 0 install_failed
+  IfFileExists "$INSTDIR\resources\engine\postgres\bin\libcrypto-3-x64.dll" 0 install_failed
+  IfFileExists "$INSTDIR\resources\engine\postgres\bin\libssl-3-x64.dll" 0 install_failed
+  IfFileExists "$INSTDIR\resources\engine\postgres\bin\icuuc67.dll" 0 install_failed
+  IfFileExists "$INSTDIR\resources\engine\postgres\bin\icudt67.dll" 0 install_failed
+  IfFileExists "$INSTDIR\resources\engine\postgres\bin\vcruntime140.dll" 0 install_failed
+  IfFileExists "$INSTDIR\resources\engine\postgres\bin\vcruntime140_1.dll" 0 install_failed
+  IfFileExists "$INSTDIR\resources\engine\postgres\bin\msvcp140.dll" 0 install_failed
+  Goto install_verified
+  install_failed:
+    IfFileExists "$INSTDIR\previous-resources\*.*" 0 install_abort
+      RMDir /r "$INSTDIR\resources"
+      Rename "$INSTDIR\previous-resources" "$INSTDIR\resources"
+    install_abort:
+    MessageBox MB_ICONSTOP "Nod could not finish extracting its files. Check free disk space and close any program using the Nod folder, then run this installer again." /SD IDOK
+    SetErrorLevel 1
+    Abort
+  install_verified:
+  ClearErrors
   Rename "$INSTDIR\previous-resources\engine\windows-runtime\guest.tar.gz" "$INSTDIR\resources\engine\windows-runtime\guest.tar.gz"
+  ClearErrors
   RMDir /r "$INSTDIR\previous-resources"
   IfFileExists "$EXEDIR\nod-Runtime-win32-x64.tar.gz" 0 runtime_copied
     ClearErrors
@@ -145,6 +214,7 @@ Section "nod"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\nod" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\nod" "NoModify" 1
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\nod" "NoRepair" 1
+  Call InstallWsl
 SectionEnd
 
 Section "Uninstall"

@@ -1,5 +1,7 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
 import type { Presentation } from '../../shared/presentation';
+import { shorten } from '../../shared/text.ts';
+import { Toggle, ToggleGroup } from './ui';
 
 type ChartVisual = Extract<Presentation, { type: 'chart' }>;
 type Series = ChartVisual['series'][number];
@@ -132,34 +134,43 @@ function CartesianChart({ visual }: { visual: ChartVisual }) {
   return (
     <>
       <div className="chart-header">
-        <div className="chart-legend" aria-label="Chart series">
-          {visual.series.map((series, index) =>
-            visual.series.length > 1 ? (
-              <button
-                type="button"
+        {visual.series.length > 1 ? (
+          <ToggleGroup
+            multiple
+            className="chart-legend"
+            aria-label="Chart series"
+            value={visible.map((series) => series.id)}
+            onValueChange={(shown) =>
+              setHidden(
+                new Set(
+                  visual.series
+                    .filter((series) => !shown.includes(series.id))
+                    .map((series) => series.id),
+                ),
+              )
+            }
+          >
+            {visual.series.map((series, index) => (
+              <Toggle
                 key={series.id}
-                aria-pressed={!hidden.has(series.id)}
+                value={series.id}
                 disabled={visible.length === 1 && !hidden.has(series.id)}
-                onClick={() =>
-                  setHidden((current) => {
-                    const next = new Set(current);
-                    if (next.has(series.id)) next.delete(series.id);
-                    else next.add(series.id);
-                    return next;
-                  })
-                }
               >
                 <i style={{ background: colours[index] }} />
                 {series.label}
-              </button>
-            ) : (
+              </Toggle>
+            ))}
+          </ToggleGroup>
+        ) : (
+          <div className="chart-legend" aria-label="Chart series">
+            {visual.series.map((series, index) => (
               <span className="chart-series" key={series.id}>
                 <i style={{ background: colours[index] }} />
                 {series.label}
               </span>
-            ),
-          )}
-        </div>
+            ))}
+          </div>
+        )}
         {(visual.chart === 'line' ? measure(visual) : visual.xLabel) && (
           <span className="chart-measure">
             {visual.chart === 'line' ? measure(visual) : visual.xLabel}
@@ -265,7 +276,7 @@ function CartesianChart({ visual }: { visual: ChartVisual }) {
                           cy={y(point.value)}
                           r={active && point.label === labels[selected] ? 5 : 3}
                           fill="currentColor"
-                          stroke="var(--surface)"
+                          stroke="var(--color-bg-raised)"
                           strokeWidth="2"
                         ></circle>
                       ))}
@@ -274,7 +285,8 @@ function CartesianChart({ visual }: { visual: ChartVisual }) {
                 })}
                 {labels.map(
                   (label, index) =>
-                    (index % step === 0 || index === labels.length - 1) && (
+                    (index === labels.length - 1 ||
+                      (index % step === 0 && labels.length - 1 - index >= step)) && (
                       <text
                         key={label}
                         x={x(index)}
@@ -289,7 +301,7 @@ function CartesianChart({ visual }: { visual: ChartVisual }) {
                                 : 'middle'
                         }
                       >
-                        {label.length > 14 ? `${label.slice(0, 12)}…` : label}
+                        {shorten(label, 14)}
                       </text>
                     ),
                 )}
@@ -485,7 +497,7 @@ function RadialChart({ visual }: { visual: ChartVisual }) {
                     d={slicePath(start, angle, visual.chart === 'donut' ? 64 : 0)}
                     fill={colours[index]}
                     fillRule="evenodd"
-                    stroke="var(--surface)"
+                    stroke="var(--color-bg-raised)"
                     strokeWidth="2"
                     className={selected === index ? 'is-selected' : ''}
                     onPointerEnter={(event) => {

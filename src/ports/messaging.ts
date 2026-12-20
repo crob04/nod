@@ -39,6 +39,7 @@ export interface InboundMessage {
   text: string;
   attachments?: MessagingAttachment[];
   replyToMessageId?: string;
+  quotesUnknownNod?: boolean;
   sentAt: Date;
 }
 
@@ -50,6 +51,8 @@ export interface InboundReaction {
   reaction: string | null;
 }
 
+export type TapResult = 'recorded' | 'answered' | 'expired' | 'unavailable' | 'retry';
+
 export interface InboundApproval {
   channelId: string;
   accountId: string;
@@ -57,6 +60,17 @@ export interface InboundApproval {
   threadId: string;
   messageId: string;
   approved: boolean;
+  acknowledge(result: TapResult): Promise<void>;
+}
+
+export interface InboundInteraction {
+  channelId: string;
+  accountId: string;
+  senderId: string;
+  threadId: string;
+  messageId: string;
+  interactionId: string;
+  optionIndex: number;
   acknowledge(result: 'recorded' | 'unavailable' | 'retry'): Promise<void>;
 }
 
@@ -87,12 +101,14 @@ export interface MessagingWebhookResult {
   messages?: InboundMessage[];
   reactions?: InboundReaction[];
   approvals?: InboundApproval[];
+  interactions?: InboundInteraction[];
   pairing?: ChannelPairingRequest;
 }
 
 export interface MessagingTransport {
   channels: MessagingChannel[];
-  canDeliverLiteral?(input: { channelId: string; text: string; literal: string }): boolean;
+  onInput?(listener: () => void): void;
+  link?(request: ChannelPairingRequest): void;
   pairing?(): Promise<ChannelLinkStatus>;
   cancelPairing?(pairingId: string, restart?: boolean): Promise<boolean>;
   unlink?(): Promise<void>;
@@ -101,6 +117,7 @@ export interface MessagingTransport {
     pair?: (request: ChannelPairingRequest) => Promise<void>,
     react?: (reaction: InboundReaction) => Promise<void>,
     approve?: (approval: InboundApproval) => Promise<void>,
+    interact?: (interaction: InboundInteraction) => Promise<void>,
   ): Promise<void>;
   receive(request: MessagingWebhook): Promise<MessagingWebhookResult>;
   post(input: {
@@ -109,6 +126,7 @@ export interface MessagingTransport {
     threadId: string;
     text: string;
     approval?: { approve: string; decline: string };
+    interaction?: { id: string; options: Array<{ label: string }> };
     attachments?: MessagingAttachment[];
     replyToMessageId?: string;
     replyToText?: string;

@@ -1,6 +1,7 @@
 import { parseFragment, type DefaultTreeAdapterMap } from 'parse5';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { shorten } from '../shared/text.ts';
 
 const apps: Record<string, string> = {
   GMAIL: 'Gmail',
@@ -12,6 +13,7 @@ const apps: Record<string, string> = {
   NOTION: 'Notion',
   LINEAR: 'Linear',
   COMPUTER: 'Computer use',
+  CHROME: 'Your Chrome',
 };
 
 export function actionTitle(action: string) {
@@ -35,11 +37,15 @@ const nodActions: Array<[string, string]> = [
   ['NOD_assignment', 'Coordinate an Agent Ops assignment'],
   ['NOD_codex', 'Read Codex work evidence'],
   ['NOD_coordination', 'Review priorities and planning preferences'],
-  ['NOD_browser', 'Continue in the browser'],
+  ['NOD_browser', 'Continue in Nod’s browser'],
   ['NOD_vault_allow', 'Use a saved sign-in'],
   ['NOD_limits_update', 'Change spending limits'],
+  ['NOD_skill_add', 'Add a skill'],
   ['NOD_bug_report_send', 'Send a bug report to the Nod team'],
   ['NOD_model_select', 'Change the model'],
+  ['NOD_bot_create', 'Create a bot'],
+  ['NOD_bot_update', 'Change a bot'],
+  ['NOD_bot_delete', 'Delete a bot'],
   ['NOD_notification_preferences_update', 'Change Nod settings'],
   ['NOD_schedule_pause', 'Pause a schedule'],
   ['NOD_schedule_cancel', 'Pause a schedule'],
@@ -359,7 +365,11 @@ function plainText(html: string) {
 export function approvalContent(
   action: string,
   args: unknown,
-): { fields?: Array<{ label: string; value: string }>; body?: string; bodyCut?: true } {
+): {
+  fields?: Array<{ label: string; value: string }>;
+  body?: string;
+  bodyCut?: true;
+} {
   if (
     /^(NOD_|CONNECTED_|mcp__)/.test(action) ||
     !args ||
@@ -402,7 +412,9 @@ const tools: Record<string, string> = {
   'source check': 'Checked a source',
   'read source': 'Read a source',
   flights: 'Searched flights',
-  browser: 'Used the browser',
+  browser: 'Used Nod’s browser',
+  'browser run': 'Used Nod’s browser',
+  chrome: 'Used your Chrome',
   'sign in': 'Signed in',
   pay: 'Entered a card',
   'browser session': 'Opened a saved session',
@@ -412,6 +424,8 @@ const tools: Record<string, string> = {
   'manage apps': 'Checked connected apps',
   'manage personal context': 'Checked schedules or memory',
   skills: 'Used a skill',
+  'skills save': 'Saved a skill',
+  'skills patch': 'Updated a skill',
   'send message': 'Sent you a message',
   'follow up': 'Queued a follow-up',
   delegate: 'Started a helper',
@@ -437,10 +451,25 @@ const computerSteps: Record<string, string> = {
   keep_out: 'Kept an app out',
 };
 
+const chromeSteps: Record<string, string> = {
+  status: 'Checked your Chrome connection',
+  tabs: 'Checked your Chrome tabs',
+  open: 'Opened a tab in your Chrome',
+  navigate: 'Navigated in your Chrome',
+  snapshot: 'Read a page in your Chrome',
+  click: 'Clicked in your Chrome',
+  type: 'Typed in your Chrome',
+  press: 'Pressed a key in your Chrome',
+  focus: 'Focused a tab in your Chrome',
+  close: 'Closed a tab in your Chrome',
+};
+
 export function toolTitle(summary: string) {
   if (tools[summary]) return tools[summary];
   const browser = /^browser ([a-z_]+)$/.exec(summary)?.[1];
-  if (browser) return `Browser: ${browser.replaceAll('_', ' ')}`;
+  if (browser) return `Nod’s browser: ${browser.replaceAll('_', ' ')}`;
+  const chrome = /^chrome ([a-z_]+)$/.exec(summary)?.[1];
+  if (chrome) return chromeSteps[chrome] ?? 'Used your Chrome';
   const computer = /^computer ([a-z_]+)$/.exec(summary)?.[1];
   if (computer) return computerSteps[computer] ?? 'Used an app';
   const server = /^mcp {2}(.+?) {2}.+$/.exec(summary)?.[1];
@@ -475,13 +504,28 @@ const host = (origin: unknown) => {
   }
 };
 
-const quoted = (text: string) => `“${text.length > 80 ? `${text.slice(0, 79)}…` : text}”`;
+const quoted = (text: string) => `“${shorten(text, 80)}”`;
 
 const dollarsOrNone = (value: unknown, label: string) =>
   value === null ? `no ${label}` : `${label} $${String(value)}`;
 
+export function objectIds(value: unknown, key = 'id') {
+  const ids = new Set<string>();
+  const pending: Array<[unknown, number]> = [[value, 0]];
+  for (let visited = 0; pending.length && visited < 500 && ids.size < 20; visited++) {
+    const [item, depth] = pending.pop()!;
+    if (!item || typeof item !== 'object' || depth > 4) continue;
+    for (const [name, child] of Object.entries(item)) {
+      const text = typeof child === 'string' || typeof child === 'number' ? String(child) : '';
+      if ((!key || name === key) && /^[^\s]{4,200}$/.test(text)) ids.add(text);
+      else if (child && typeof child === 'object') pending.push([child, depth + 1]);
+    }
+  }
+  return [...ids];
+}
+
 export function recordedTitle(action: string) {
-  if (action === 'NOD_browser') return 'Browser';
+  if (action === 'NOD_browser') return 'Nod’s browser';
   if (action === 'NOD_workspace_command') return 'Run a workspace command';
   if (action === 'NOD_notification_preferences_update') return 'Change settings';
   if (action.startsWith('NOD_') && action !== 'NOD_read_source') return approvalTitle(action).title;
@@ -490,7 +534,7 @@ export function recordedTitle(action: string) {
 }
 
 export function recordedAction(action: string, target?: string | null) {
-  if (action === 'NOD_browser' && target) return { label: `Browser: ${target}` };
+  if (action === 'NOD_browser' && target) return { label: `Nod’s browser: ${target}` };
   return { label: recordedTitle(action), ...(target ? { target } : {}) };
 }
 
@@ -502,6 +546,7 @@ export function actionTarget(
   const target = (() => {
     if (action === 'NOD_bug_report_send')
       return args.includeReport === true ? 'with a diagnostic report' : 'summary only';
+    if (action === 'NOD_skill_add') return words(args.name)[0];
     if (action === 'NOD_browser') {
       const step = String(args.step ?? '');
       const control = Array.isArray(args.control)
@@ -530,6 +575,7 @@ export function actionTarget(
         ? `${model} for ${work}`
         : model;
     }
+    if (action.startsWith('NOD_bot_')) return words(args.name ?? details?.botName)[0];
     if (action === 'NOD_limits_update')
       return [
         'monthlyUsd' in args && dollarsOrNone(args.monthlyUsd, 'monthly limit'),
@@ -539,6 +585,19 @@ export function actionTarget(
         .join(', ');
     if (action === 'NOD_notification_preferences_update')
       return [...new Set(Object.keys(args).map((key) => settingNames[key] ?? key))].join(', ');
+    if (action.startsWith('CHROME_')) {
+      const host = typeof args.host === 'string' ? args.host : undefined;
+      const control = args.control as { role?: unknown; label?: unknown } | undefined;
+      const what =
+        typeof control?.label === 'string' && control.label
+          ? quoted(control.label)
+          : typeof args.url === 'string'
+            ? args.url
+            : typeof control?.role === 'string'
+              ? control.role
+              : '';
+      return [what, host && `in your Chrome (${host})`].filter(Boolean).join(' ');
+    }
     if (action.startsWith('COMPUTER_')) {
       const app = (args.app as { name?: unknown } | undefined)?.name;
       const control = args.control as { role?: unknown; name?: unknown } | undefined;

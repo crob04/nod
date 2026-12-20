@@ -8,7 +8,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import pg from 'pg';
 import type { RuntimeContext, RuntimeResult } from '../src/ports/agent.ts';
-import { initialStreamState, streamReducer, type StreamAction } from '../src/web/lib/streams.ts';
+import {
+  initialStreamState,
+  streamReducer,
+  streamsForChat,
+  type StreamAction,
+} from '../src/web/lib/streams.ts';
 import { accessCookie, accessKey } from '../src/server/access.ts';
 
 test(
@@ -30,7 +35,8 @@ test(
     const thread = await import('../src/server/thread.ts');
     const { createApp } = await import('../src/server/app.ts');
     const { createPersonalService } = await import('../src/server/personal.ts');
-    const { port } = await import('../src/server/config.ts');
+    const { createTasks } = await import('../src/server/tasks.ts');
+    const { ownerId, port } = await import('../src/server/config.ts');
     const { events } = await import('../src/server/events.ts');
     const contexts = new Map<string, RuntimeContext>();
     const releases = new Map<string, (value: RuntimeResult) => void>();
@@ -62,6 +68,7 @@ test(
         refresh() {},
       });
       await personal.initialize({ workers: false });
+      await createTasks({ pool: db.pool, ownerId }).initialize();
       await thread.startThreadWorkers({
         browserStep: async () => 'run',
         async runTurn(context) {
@@ -84,6 +91,15 @@ test(
         },
       });
       const origin = await app.listen({ host: '127.0.0.1', port: 0 });
+      const stateRevision = async () => {
+        const result = await app.inject({ url: '/api/state', headers });
+        assert.equal(result.statusCode, 200);
+        return result.json().eventRevision;
+      };
+      const initial = await stateRevision();
+      events.emit('event', { type: 'refresh' });
+      const changed = await stateRevision();
+      assert.ok(changed && changed !== initial);
       const response = await new Promise<IncomingMessage>((resolve, reject) => {
         get(`${origin}/api/events`, { headers, signal: controller.signal }, resolve).on(
           'error',
@@ -114,6 +130,11 @@ test(
         if (!controller.signal.aborted) throw error;
       });
       await waitFor(() => wire.some((event) => event.type === 'refresh'));
+      assert.equal(wire.find((event) => event.type === 'refresh')?.eventRevision, changed);
+      events.emit('event', { type: 'activity', ownerId: 'another-owner', items: [] });
+      assert.equal(await stateRevision(), changed);
+      events.emit('event', { type: 'activity', ownerId, items: [] });
+      assert.notEqual(await stateRevision(), changed);
       const modes = [
         { channel: 'telegram:account_one:sender_one', source: 'user', marker: 'telegram-one' },
         { channel: 'telegram:account_two:sender_two', source: 'user', marker: 'telegram-two' },
@@ -167,6 +188,58 @@ test(
       await waitFor(() =>
         wire.some((event) => event.streamId === 'stream-web-reply' && event.done),
       );
+      const botId = randomUUID();
+      await db.pool.query(
+        `INSERT INTO bots(id,owner_id,name,job,avatar,model,uid) VALUES($1,'local-development','Alex','Helper','clay:a','{}',100001)`,
+        [botId],
+      );
+      const botTurnId = (
+        await thread.submitUserMessage('Synthetic bot prompt', [], { botId, channel: 'web' })
+      ).turnId;
+      await waitFor(() => contexts.has(botTurnId));
+      const botContext = contexts.get(botTurnId)!;
+      const botStreamId = randomUUID();
+      botContext.delta('Bot-only reply', botStreamId);
+      await waitFor(() => wire.some((event) => event.streamId === botStreamId));
+      const botWire = wire.find((event) => event.streamId === botStreamId);
+      assert.equal(botWire?.botId, botId);
+      let botStreamState = streamReducer(initialStreamState, {
+        type: 'delta',
+        threadId: String(botWire?.threadId ?? ''),
+        turnId: botTurnId,
+        botId: typeof botWire?.botId === 'string' ? botWire.botId : null,
+        streamId: botStreamId,
+        text: 'Bot-only reply',
+      });
+      assert.deepEqual(streamsForChat(botStreamState.active, null), {});
+      assert.deepEqual(streamsForChat(botStreamState.active, botId), {
+        [botStreamId]: 'Bot-only reply',
+      });
+      await botContext.reply('Bot-only reply', botStreamId);
+      releases.get(botTurnId)!({ status: 'succeeded' });
+      await waitFor(
+        async () =>
+          (await db.pool.query('SELECT status FROM turns WHERE id=$1', [botTurnId])).rows[0]
+            ?.status === 'succeeded',
+      );
+      botStreamState = streamReducer(botStreamState, {
+        type: 'persisted',
+        threadId: String(botWire?.threadId ?? ''),
+        streamIds: [],
+        discardedTurnIds: [],
+        activeBotIds: [botId],
+      });
+      assert.deepEqual(streamsForChat(botStreamState.active, botId), {
+        [botStreamId]: 'Bot-only reply',
+      });
+      botStreamState = streamReducer(botStreamState, {
+        type: 'persisted',
+        botId,
+        streamIds: [botStreamId],
+        discardedTurnIds: [botTurnId],
+      });
+      assert.deepEqual(streamsForChat(botStreamState.active, null), {});
+      assert.deepEqual(streamsForChat(botStreamState.active, botId), {});
     } finally {
       controller.abort();
       try {

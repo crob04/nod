@@ -9,6 +9,8 @@ import { recordedAction, toolTitle } from './action-presentation.ts';
 import { workspaceCommandsSql, workspaceCommand } from './workspace-commands.ts';
 import type { ChannelPresentation } from './channels.ts';
 import { classifyVerificationReply } from '../shared/verification-code.ts';
+import { previewableUrl } from '../shared/link-preview.ts';
+import { logFailure } from './failure-log.ts';
 import {
   abortTurns,
   activeHandoffSql,
@@ -45,6 +47,15 @@ const waits = z.array(
   z.object({ who: z.string().trim().min(1), via: z.string().trim().min(1) }).strict(),
 );
 const nextCheck = z.iso.datetime({ offset: true });
+const wakeCheck = z
+  .object({
+    kind: z.enum(['url_change', 'file_exists']),
+    target: z.string().trim().min(1).max(2000),
+    baseline: z.string().max(256).optional(),
+    intervalMinutes: z.number().int().min(1).max(1440).optional(),
+    failures: z.number().int().min(0).max(10).optional(),
+  })
+  .strict();
 const credentialUrl = /(?<![\w/])(?:[a-z][a-z\d+.-]*:)?\/\/[^/\s?#<>]*@/iu;
 const input = z.discriminatedUnion('action', [
   z.object({ action: z.literal('list') }).strict(),
@@ -55,15 +66,25 @@ const input = z.discriminatedUnion('action', [
       retry: z.boolean().optional(),
     })
     .strict(),
-  z.object({ action: z.literal('stop'), id: z.uuid().optional() }).strict(),
+  z
+    .object({ action: z.literal('stop'), id: z.uuid().optional(), botId: z.uuid().optional() })
+    .strict(),
   z
     .object({
       action: z.literal('start'),
+      botId: z.uuid().optional(),
+      assignments: z
+        .array(
+          z.strictObject({ botId: z.uuid(), title: now, doneWhen: now, brief: now.optional() }),
+        )
+        .min(1)
+        .max(20)
+        .optional(),
       title: z.string().trim().min(1),
       key: z.string().trim().min(1).max(200).optional(),
-      message: z.string().trim().min(1),
+      message: z.string().trim().min(1).optional(),
       doneWhen: z.string().trim().min(1),
-      now,
+      now: now.optional(),
       brief: z.string().trim().min(1).optional(),
       steps: z.array(now).optional(),
       waitingFor: waits.optional(),
@@ -75,11 +96,13 @@ const input = z.discriminatedUnion('action', [
     .object({
       action: z.literal('update'),
       id: z.uuid(),
+      title: z.string().trim().min(1).optional(),
       now: now.optional(),
       steps: z.array(now).optional(),
       stepIndex: z.number().int().nonnegative().optional(),
       waitingFor: waits.optional(),
       nextCheck: nextCheck.optional(),
+      wakeCheck: wakeCheck.nullable().optional(),
     })
     .strict(),
   z
@@ -88,6 +111,7 @@ const input = z.discriminatedUnion('action', [
       id: z.uuid(),
       status: z.enum(['done', 'cancelled']),
       result: z.string().trim().min(1),
+      verified: z.string().trim().min(1).max(500).optional(),
     })
     .strict(),
 ]);
@@ -112,8 +136,14 @@ type Row = {
   answered: boolean;
   question: string | null;
   question_message_id: string | null;
+  finish_message_id: string | null;
   handoff: boolean;
   model: ModelSelection | null;
+  bot_id: string | null;
+  main_message_id: string | null;
+  main_result_id: string | null;
+  coordinator_id: string | null;
+  bot_name: string;
   work: WorkKind | null;
   schedule_model: ModelSelection | null;
 };
@@ -122,7 +152,13 @@ function failure(message: string, statusCode = 400) {
   return Object.assign(new Error(message), { statusCode });
 }
 
-function status(row: Row): TaskStatus {
+export function taskStatus(row: {
+  state: 'open' | 'done' | 'cancelled';
+  turn_status: string | null;
+  answered: boolean;
+  waiting_for: unknown[];
+  next_check: Date | null;
+}): TaskStatus {
   if (row.state !== 'open') return row.state;
   if (row.turn_status === 'queued') return 'queued';
   if (row.turn_status === 'running') return 'working';
@@ -136,7 +172,7 @@ function status(row: Row): TaskStatus {
 function taskFacts(task: Task, detail: boolean) {
   const index = task.stepIndex ?? 0;
   return {
-    title: task.title,
+    title: task.delegation ? `${task.delegation.name}: ${task.title}` : task.title,
     status: task.status,
     now: task.now,
     ...(task.question ? { question: task.question } : {}),
@@ -162,6 +198,12 @@ export function createTasks(options: {
   refresh?: () => void;
   clearBrowser?: (id: string) => Promise<void>;
   validateModel?: (choice: ModelSelection) => ModelSelection;
+  evaluateWakeCheck?: (
+    threadId: string,
+    taskId: string,
+    check: z.infer<typeof wakeCheck>,
+  ) => Promise<{ changed: boolean; baseline?: string; summary?: string }>;
+  onTaskDone?: (taskId: string) => void;
 }) {
   const { pool, ownerId } = options;
   const refresh = options.refresh ?? (() => {});
@@ -191,7 +233,9 @@ export function createTasks(options: {
            COALESCE(${activeHandoffSql},false) AS handoff,
            COALESCE(q.text,CASE WHEN u.status='cancelled' THEN continuation.text END) AS question,
            COALESCE(q.id,CASE WHEN u.status='cancelled' THEN continuation.id END) AS question_message_id,
-           t.model,CASE WHEN t.session_id=t.id THEN ${workKindSql('t', 'NULL')} END AS work,
+           t.finish_message_id,CASE WHEN t.report_main OR t.coordinator_id IS NOT NULL THEN t.main_message_id END AS main_message_id,t.main_result_id,t.coordinator_id,
+           (SELECT name FROM bots b WHERE b.owner_id=t.owner_id AND b.id=t.bot_id) AS bot_name,
+           t.model,t.bot_id,CASE WHEN t.session_id=t.id THEN ${workKindSql('t', 'NULL')} END AS work,
            work_schedule.model AS schedule_model
          FROM ranked t LEFT JOIN turns u ON u.id=t.turn_id AND u.owner_id=t.owner_id
          ${workOriginSql('t')}
@@ -216,11 +260,21 @@ export function createTasks(options: {
       )
     ).rows;
     return rows.map((row) => {
-      const value = status(row);
+      const value = taskStatus(row);
       const open = row.state === 'open';
       return {
         id: row.id,
         messageId: row.message_id,
+        ...(row.main_message_id
+          ? {
+              delegation: {
+                messageId: row.main_message_id,
+                resultId: row.main_result_id,
+                name: row.bot_name,
+                parentId: row.coordinator_id,
+              },
+            }
+          : {}),
         steps: row.steps,
         stepIndex: row.step_index,
         revision: row.revision,
@@ -232,6 +286,7 @@ export function createTasks(options: {
         status: value,
         question: value === 'needs_you' ? row.question : null,
         questionMessageId: value === 'needs_you' ? row.question_message_id : null,
+        finishMessageId: value === 'done' ? row.finish_message_id : null,
         ...(value === 'needs_you' && row.handoff ? { browserHandoff: true } : {}),
         waitingFor: open ? row.waiting_for : [],
         nextCheck:
@@ -241,6 +296,7 @@ export function createTasks(options: {
         createdAt: row.created_at.toISOString(),
         updatedAt: row.updated_at.toISOString(),
         closedAt: row.closed_at?.toISOString() ?? null,
+        botId: row.bot_id ?? null,
         ...(row.work
           ? {
               model: row.model,
@@ -264,9 +320,9 @@ export function createTasks(options: {
     ).rows;
   }
 
-  async function modelTask(id: string) {
+  async function modelTask(id: string, connection: Pick<Pool, 'query'> = pool) {
     const task = (
-      await pool.query<{ title: string }>(
+      await connection.query<{ title: string }>(
         'SELECT title FROM tasks WHERE id=$1 AND owner_id=$2 AND session_id=id',
         [z.uuid().parse(id), ownerId],
       )
@@ -275,8 +331,8 @@ export function createTasks(options: {
     return task.title;
   }
 
-  async function workOf(id: string) {
-    const task = (await read(pool, { id, closed: true }))[0];
+  async function workOf(id: string, connection: Pick<Pool, 'query'> = pool) {
+    const task = (await read(connection, { id, closed: true }))[0];
     return task?.work ? { kind: task.work, schedule: task.scheduleModel ?? null } : undefined;
   }
 
@@ -322,30 +378,46 @@ export function createTasks(options: {
     );
   }
 
+  const availableTaskSql = `(t.bot_id IS NULL OR EXISTS(SELECT 1 FROM bots b
+    WHERE b.owner_id=t.owner_id AND b.id=t.bot_id AND b.archived_at IS NULL))`;
+
   async function resolveReply(client: PoolClient, threadId: string, messageId: string) {
     const row = (
       await client.query(
-        `SELECT t.id AS task_id,t.turn_id AS id,t.session_id,true AS background FROM tasks t
+        `SELECT t.id AS task_id,t.turn_id AS id,t.session_id,t.bot_id,m.bot_id AS reply_chat,true AS background FROM tasks t
        JOIN turns u ON u.id=t.turn_id AND u.owner_id=t.owner_id
        JOIN messages m ON m.owner_id=t.owner_id AND m.thread_id=u.thread_id
        LEFT JOIN turns mt ON mt.id=m.turn_id AND mt.owner_id=m.owner_id
        LEFT JOIN messages parent ON parent.id=m.reply_to_message_id AND parent.owner_id=m.owner_id AND parent.thread_id=m.thread_id
        LEFT JOIN turns pt ON pt.id=parent.turn_id AND pt.owner_id=parent.owner_id
-       WHERE t.owner_id=$1 AND u.thread_id=$2 AND m.id=$3
-         AND ${taskMessageSql} ORDER BY t.updated_at DESC LIMIT 1`,
+       WHERE t.owner_id=$1 AND u.thread_id=$2 AND m.id=$3 AND m.hidden_at IS NULL
+         AND ${availableTaskSql}
+         AND ((t.bot_id IS NOT DISTINCT FROM m.bot_id AND ${taskMessageSql}) OR
+           (m.bot_id IS NULL AND t.main_message_id IS NOT NULL AND (
+             (t.main_message_id=m.id AND t.state='open' AND t.report_main)
+             OR (m.turn_id IS NULL AND m.role='assistant' AND (pt.task_id=t.id OR m.reply_to_message_id=t.message_id OR (m.reply_to_message_id=t.main_message_id AND t.coordinator_id IS NULL)))
+             OR (m.speaker_bot_id=t.bot_id AND mt.task_id=t.id))))
+         ORDER BY t.updated_at DESC LIMIT 1`,
         [ownerId, threadId, messageId],
       )
     ).rows[0];
     return row
-      ? { ...row, record: (turnId: string) => recordInput(client, row.task_id, turnId) }
+      ? {
+          ...row,
+          record: (turnId: string) =>
+            recordInput(client, row.task_id, turnId, row.reply_chat === null),
+        }
       : undefined;
   }
 
-  async function recordInput(client: PoolClient, id: string, turnId: string) {
+  async function recordInput(client: PoolClient, id: string, turnId: string, fromMain = false) {
     const task = (
       await client.query(
-        "UPDATE tasks SET revision=revision+1,state='open',closed_at=NULL,turn_id=$3,updated_at=now() WHERE id=$1 AND owner_id=$2 RETURNING revision,session_id",
-        [id, ownerId, turnId],
+        `UPDATE tasks SET revision=revision+1,state='open',closed_at=NULL,finish_message_id=NULL,turn_id=$3,updated_at=now(),
+          report_main=CASE WHEN main_message_id IS NOT NULL AND (state<>'open' OR (coordinator_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM tasks p WHERE p.id=tasks.coordinator_id AND p.owner_id=tasks.owner_id AND p.state='open'))) THEN $4 ELSE report_main END,
+          coordinator_id=CASE WHEN state='open' AND EXISTS(SELECT 1 FROM tasks p WHERE p.id=tasks.coordinator_id AND p.owner_id=tasks.owner_id AND p.state='open') THEN coordinator_id END,main_result_id=NULL
+          WHERE id=$1 AND owner_id=$2 RETURNING revision,session_id`,
+        [id, ownerId, turnId, fromMain],
       )
     ).rows[0];
     await client.query('UPDATE turns SET task_id=$1,task_revision=$2 WHERE id=$3 AND owner_id=$4', [
@@ -354,6 +426,16 @@ export function createTasks(options: {
       turnId,
       ownerId,
     ]);
+    await client.query(
+      `UPDATE approvals a SET status='expired' FROM turns u
+       WHERE u.id=a.turn_id AND u.owner_id=a.owner_id AND a.owner_id=$1 AND a.status='pending'
+         AND u.session_id=$2 AND u.id<>$3 AND u.status IN ('waiting','cancelled')`,
+      [ownerId, task.session_id, turnId],
+    );
+    await client.query(
+      "UPDATE card_interactions SET status='superseded',updated_at=now() WHERE owner_id=$1 AND session_id=$2 AND status='open' AND turn_id IS DISTINCT FROM $3",
+      [ownerId, task.session_id, turnId],
+    );
     await client.query(
       "UPDATE turns SET status='cancelled',finished_at=now() WHERE session_id=$1 AND owner_id=$2 AND status='waiting' AND id<>$3",
       [task.session_id, ownerId, turnId],
@@ -366,17 +448,24 @@ export function createTasks(options: {
     sourceMessageId: string,
     parentTurnId: string,
     retry?: boolean,
+    sourcePrompt?: string,
   ) {
     const task = (
       await client.query(
-        `SELECT t.*,u.thread_id,u.channel,u.channel_source_id FROM tasks t
-        JOIN turns u ON u.id=$3 AND u.owner_id=t.owner_id
-        JOIN turns first ON first.id=t.turn_id AND first.thread_id=u.thread_id AND first.owner_id=t.owner_id
-       WHERE t.id=$1 AND t.owner_id=$2 FOR NO KEY UPDATE OF t`,
+        `SELECT t.*,parent.thread_id,parent.channel,parent.channel_source_id,parent.bot_id AS parent_bot_id,
+          COALESCE(${activeHandoffSql},false) AS handoff
+       FROM tasks t
+        JOIN turns parent ON parent.id=$3 AND parent.owner_id=t.owner_id
+        JOIN turns u ON u.id=t.turn_id AND u.thread_id=parent.thread_id AND u.owner_id=t.owner_id
+       WHERE t.id=$1 AND t.owner_id=$2 AND ${availableTaskSql} FOR NO KEY UPDATE OF t`,
         [taskId, ownerId, parentTurnId],
       )
     ).rows[0];
     if (!task) throw failure('Task not found.', 404);
+    if (task.handoff)
+      throw failure(
+        'This task is waiting on an open browser handoff. Point the owner to the Browser panel or Open browser on the task card instead of sending a task reply.',
+      );
     const sourceId = `task-delivery:${task.session_id}:${sourceMessageId}`;
     const prior = (
       await client.query('SELECT id FROM turns WHERE owner_id=$1 AND source_id=$2', [
@@ -392,6 +481,7 @@ export function createTasks(options: {
       )
     ).rows[0];
     if (!message) throw failure('A task update needs an owner message.');
+    const text = sourcePrompt ?? message.text;
     const closed = task.state !== 'open';
     if (closed) {
       const bound =
@@ -407,7 +497,7 @@ export function createTasks(options: {
             `WITH answered AS (
                SELECT a.id,a.owner_id,a.turn_id,a.role FROM messages m
                JOIN turns u ON u.id=m.turn_id AND u.id=$5 AND u.owner_id=m.owner_id AND u.source='user'
-               JOIN messages a ON a.owner_id=m.owner_id AND a.thread_id=m.thread_id
+               JOIN messages a ON a.owner_id=m.owner_id AND a.thread_id=m.thread_id AND a.bot_id IS NOT DISTINCT FROM m.bot_id
                LEFT JOIN turns r ON r.id=a.turn_id AND r.owner_id=a.owner_id
                WHERE m.id=$3 AND m.owner_id=$1 AND m.thread_id=$2 AND m.hidden_at IS NULL
                  AND m.reply_to_message_id IS NULL AND m.approval_answer IS NULL AND NOT ${withdrawnSql('m')}
@@ -424,12 +514,15 @@ export function createTasks(options: {
           )
         ).rowCount;
       if (!bound)
-        throw failure('That task is closed. To continue it, reply to one of its messages.');
+        throw failure(
+          'That task is closed. Call task start for a new task, or the owner can reply directly to one of that task’s messages.',
+        );
     }
-    const turnId = await enqueueTurn(message.text, {
+    const turnId = await enqueueTurn(text, {
       source: 'task',
       sourceId,
       sessionId: task.session_id,
+      botId: task.bot_id ?? null,
       parentTurnId: closed ? task.turn_id : parentTurnId,
       background: true,
       channel: task.channel,
@@ -441,7 +534,7 @@ export function createTasks(options: {
       [sourceMessageId, turnId, ownerId],
     );
     if (!claimed.rowCount) return;
-    await recordInput(client, taskId, turnId);
+    await recordInput(client, taskId, turnId, !!task.main_message_id && !task.parent_bot_id);
   }
 
   async function stop(
@@ -453,7 +546,7 @@ export function createTasks(options: {
   ) {
     const task = (
       await client.query(
-        `SELECT t.session_id FROM tasks t JOIN turns u ON u.id=t.turn_id
+        `SELECT t.session_id FROM tasks t JOIN turns u ON u.id=t.turn_id AND u.owner_id=t.owner_id
        WHERE t.id=$1 AND t.owner_id=$2 AND u.thread_id=$3 FOR NO KEY UPDATE OF t`,
         [id, ownerId, threadId],
       )
@@ -470,6 +563,10 @@ export function createTasks(options: {
       "UPDATE tasks SET state='cancelled',closed_at=now(),updated_at=now() WHERE id=$1 AND owner_id=$2 AND state='open'",
       [id, ownerId],
     );
+    await client.query(
+      "UPDATE card_interactions SET status='cancelled',updated_at=now() WHERE owner_id=$1 AND session_id=ANY($2::uuid[]) AND status='open'",
+      [ownerId, [task.session_id, ...cancelled.tasks.map((task) => task.sessionId)]],
+    );
     if (updated.rowCount)
       afterCommit(client, () =>
         capture?.({ event: 'task_finished', properties: { status: 'cancelled', actor } }),
@@ -485,29 +582,72 @@ export function createTasks(options: {
     capture?: CaptureAnalytics,
     priorMessageId?: string,
     priorHandoff = false,
-  ) {
+    sourcePrompt?: string,
+    coordinator?: { id: string; messageId: string | null },
+  ): Promise<
+    | Task
+    | { tasks: Task[] }
+    | {
+        task?: Task;
+        stopped?: { tasks: string[]; otherRuns: number };
+        cancelled: Awaited<ReturnType<typeof cancelTurns>>;
+      }
+  > {
     const request = input.parse(raw);
-    if (request.action === 'list') return { tasks: await read(client) };
     const current = (
       await client.query('SELECT * FROM turns WHERE id=$1 AND owner_id=$2', [turn.turnId, ownerId])
     ).rows[0];
+    const main =
+      !current.bot_id &&
+      current.session_id === turn.threadId &&
+      current.source === 'user' &&
+      !current.background &&
+      !current.proactive &&
+      !current.task_id &&
+      !turn.scheduledRun;
+    const sameChat = (task: Task) =>
+      (task.botId ?? null) === (current.bot_id ?? null) || (main && !!task.delegation);
+    if (request.action === 'list') return { tasks: (await read(client)).filter(sameChat) };
+    const own = async (ids: string[]) => {
+      const { rows } = await client.query<{ id: string }>(
+        `SELECT id FROM tasks WHERE owner_id=$1 AND id=ANY($2::uuid[]) AND (bot_id IS NOT DISTINCT FROM $3::uuid OR ($4 AND ($5 OR report_main OR coordinator_id IS NOT NULL)))`,
+        [ownerId, ids, current.bot_id ?? null, main, request.action === 'stop'],
+      );
+      if (rows.length !== new Set(ids).size) throw failure('That task belongs to another chat.');
+    };
+    const chatSession =
+      current.session_id === turn.threadId ||
+      Boolean(current.bot_id && current.session_id === current.bot_id);
     if (request.action === 'reply') {
-      if (current.task_id || current.session_id !== turn.threadId || !sourceMessageId)
-        throw failure('Only the main chat can send owner updates to tasks.');
+      if (current.task_id || !chatSession || !sourceMessageId)
+        throw failure('Only a chat can send owner updates to tasks.');
       const ids = new Set(request.ids);
       if (request.retry && ids.size !== 1) throw failure('A retry must name one task.');
-      for (const id of ids) await deliver(client, id, sourceMessageId, turn.turnId, request.retry);
-      return { tasks: await read(client) };
+      await own([...ids]);
+      for (const id of ids)
+        await deliver(client, id, sourceMessageId, turn.turnId, request.retry, sourcePrompt);
+      return { tasks: (await read(client)).filter(sameChat) };
     }
     if (request.action === 'stop') {
       if (current.task_id) throw failure('Use finish to close your own task.');
-      if (current.session_id !== turn.threadId || !sourceMessageId)
-        throw failure('Only the main chat can stop tasks.');
+      if (!chatSession || !sourceMessageId) throw failure('Only a chat can stop tasks.');
+      if (
+        request.botId &&
+        (!main ||
+          request.id ||
+          !(
+            await client.query(
+              'SELECT 1 FROM bots WHERE id=$1 AND owner_id=$2 AND archived_at IS NULL',
+              [request.botId, ownerId],
+            )
+          ).rowCount)
+      )
+        throw failure('Stop a named bot from main chat or specify one task ID.');
       if (!request.id) {
         const cancelled = await cancelTurns(
           client,
           turn.threadId,
-          { background: true },
+          { background: !request.botId, botId: request.botId ?? current.bot_id ?? null },
           capture,
           'agent',
         );
@@ -516,25 +656,35 @@ export function createTasks(options: {
         const otherRuns = cancelled.browsers.filter((id) => !sessions.has(id)).length;
         return { stopped: { tasks, otherRuns }, cancelled };
       }
+      await own([request.id]);
       const cancelled = await stop(client, request.id, turn.threadId, capture, 'agent');
       return { task: (await read(client, { id: request.id, closed: true }))[0], cancelled };
     }
     let id: string;
     if (request.action === 'start') {
+      if (request.botId || request.assignments) {
+        if (!main || !sourceMessageId || request.model || (request.botId && request.assignments))
+          throw failure(
+            'Only an owner request in main chat can delegate to bots using their own models.',
+          );
+        const targets = new Set(request.assignments?.map((a) => a.botId) ?? [request.botId!]);
+        if (
+          (
+            await client.query(
+              'SELECT id FROM bots WHERE owner_id=$1 AND id=ANY($2::uuid[]) AND archived_at IS NULL FOR SHARE',
+              [ownerId, [...targets]],
+            )
+          ).rowCount !== targets.size
+        )
+          throw failure('A requested bot is unavailable.');
+      }
       if (current.task_id) throw failure('This session already has a task. Use update.');
       let startAfter: Date | undefined;
       if (current.proactive) {
         if (!request.key)
           throw failure('Use a stable source record and change as the key for this work.');
-        if (
-          (
-            await client.query('SELECT proactive_paused FROM preferences WHERE owner_id=$1', [
-              ownerId,
-            ])
-          ).rows[0]?.proactive_paused
-        )
-          throw failure('Private preparation is paused.');
-        const prefs = await preferences.get();
+        const prefs = await preferences.get(client);
+        if (prefs.proactivePaused) throw failure('Private preparation is paused.');
         if (isQuietTime(prefs)) startAfter = deliveryTime(prefs, Date.now()) ?? undefined;
         const existing = (
           await client.query<{ id: string }>(
@@ -546,7 +696,7 @@ export function createTasks(options: {
         if (existing) return (await read(client, { id: existing.id, closed: true }))[0];
       }
       id = randomUUID();
-      const independent = current.proactive || current.session_id === turn.threadId;
+      const independent = current.proactive || chatSession;
       if (request.model && (current.proactive || !independent || !sourceMessageId))
         throw failure('Only a task you start from chat can have its own model.');
       const model = request.model && validateModel(request.model);
@@ -559,20 +709,39 @@ export function createTasks(options: {
                 `SELECT m.id,m.text FROM messages m WHERE m.id=$1 AND m.owner_id=$2 AND m.thread_id=$3
                  AND m.turn_id=$4 AND m.role='assistant' AND m.hidden_at IS NULL
                  AND m.attachments='[]'::jsonb AND m.presentation IS NULL AND m.answer_choices IS NULL
-                 AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.owner_id=m.owner_id AND t.message_id=m.id)`,
+                 AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.owner_id=m.owner_id AND (t.message_id=m.id OR t.main_message_id=m.id))`,
                 [priorMessageId, ownerId, turn.threadId, turn.turnId],
               )
             ).rows[0]
           : undefined;
-      const messageId = current.proactive
-        ? null
-        : prior && resemblesTaskAcknowledgement(prior.text, request.message, priorHandoff)
-          ? prior.id
-          : await insertAssistantMessage(client, turn, request.message);
+      const startMessage = request.message ?? request.now ?? request.title;
+      const silentStart = current.proactive || turn.scheduledRun;
+      const messageId = coordinator
+        ? coordinator.messageId
+        : silentStart
+          ? null
+          : prior && resemblesTaskAcknowledgement(prior.text, startMessage, priorHandoff)
+            ? prior.id
+            : await insertAssistantMessage(
+                client,
+                turn,
+                startMessage,
+                [],
+                undefined,
+                sourceMessageId &&
+                  (
+                    await client.query(
+                      `SELECT 1 FROM messages WHERE owner_id=$1 AND thread_id=$2 AND turn_id=$3 AND role='user' AND id<>$4`,
+                      [ownerId, turn.threadId, turn.turnId, sourceMessageId],
+                    )
+                  ).rowCount
+                  ? sourceMessageId
+                  : undefined,
+              );
       const sessionId = independent ? id : current.session_id;
       await client.query(
-        `INSERT INTO tasks(id,owner_id,turn_id,session_id,source_message_id,message_id,title,done_when,brief,now_text,steps,waiting_for,next_check,applied_revision,activity_key,model)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+        `INSERT INTO tasks(id,owner_id,turn_id,session_id,source_message_id,message_id,title,done_when,brief,now_text,steps,waiting_for,next_check,applied_revision,activity_key,model,bot_id)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
         [
           id,
           ownerId,
@@ -583,13 +752,14 @@ export function createTasks(options: {
           request.title,
           request.doneWhen,
           request.brief ?? request.doneWhen,
-          request.now,
+          request.now ?? startMessage,
           JSON.stringify(request.steps ?? []),
           JSON.stringify(request.waitingFor ?? []),
           request.nextCheck ?? null,
           independent ? 0 : 1,
           current.proactive ? `${turn.threadId}:${request.key}` : null,
           model ? JSON.stringify(model) : null,
+          request.botId ?? current.bot_id ?? null,
         ],
       );
       if (independent) {
@@ -601,11 +771,12 @@ export function createTasks(options: {
         ).rows[0];
         if (!source && !current.proactive) throw failure('Owner request not found.');
         const child = await enqueueTurn(
-          current.proactive ? (request.brief ?? request.doneWhen) : source!.text,
+          current.proactive ? (request.brief ?? request.doneWhen) : (sourcePrompt ?? source!.text),
           {
             source: current.proactive ? 'event' : 'task',
             proactive: false,
             sessionId: id,
+            botId: request.botId ?? current.bot_id ?? null,
             parentTurnId: turn.turnId,
             channel: current.channel,
             channelSourceId: current.channel_source_id,
@@ -619,16 +790,63 @@ export function createTasks(options: {
           child,
         ]);
         await link(client, child, id);
+        if (request.botId) {
+          const starter = await insertAssistantMessage(
+            client,
+            { threadId: turn.threadId, turnId: child, chat: request.botId },
+            `From Nod · ${request.title}`,
+          );
+          await client.query(`UPDATE messages SET quiet=true WHERE id=$1 AND owner_id=$2`, [
+            starter,
+            ownerId,
+          ]);
+          await client.query(
+            `UPDATE tasks SET main_message_id=message_id,message_id=$3,report_main=$4,coordinator_id=$5 WHERE id=$1 AND owner_id=$2`,
+            [id, ownerId, starter, !coordinator, coordinator?.id],
+          );
+        }
+        if (request.assignments) {
+          await client.query(
+            `UPDATE turns SET start_after='infinity' WHERE id=$1 AND owner_id=$2`,
+            [child, ownerId],
+          );
+          for (const assignment of request.assignments)
+            await act(
+              client,
+              turn,
+              { action: 'start', ...assignment },
+              sourceMessageId,
+              capture,
+              undefined,
+              false,
+              sourcePrompt,
+              { id, messageId },
+            );
+        }
       } else await link(client, turn.turnId, id);
     } else {
       id = request.id;
       if (current.task_id !== id)
         throw failure('Only the task session can change its progress or result.');
+      if (request.action === 'update' && request.wakeCheck) {
+        if (request.wakeCheck.kind === 'url_change') {
+          if (!previewableUrl(request.wakeCheck.target)?.startsWith('https://'))
+            throw failure(
+              'wakeCheck url_change requires a public HTTPS URL without embedded credentials.',
+            );
+        } else if (
+          request.wakeCheck.target.startsWith('/') ||
+          request.wakeCheck.target.split(/[\\/]/).includes('..')
+        ) {
+          throw failure('wakeCheck file_exists requires a relative path inside the task folder.');
+        }
+      }
       const updated =
         request.action === 'update'
           ? await client.query(
-              `UPDATE tasks SET now_text=COALESCE($3,now_text),steps=COALESCE($4,steps),step_index=COALESCE($5,step_index),
-           waiting_for=COALESCE($6,waiting_for),next_check=COALESCE($7,next_check),updated_at=now()
+              `UPDATE tasks SET title=COALESCE($8,title),now_text=COALESCE($3,now_text),steps=COALESCE($4,steps),step_index=COALESCE($5,step_index),
+           waiting_for=COALESCE($6,waiting_for),next_check=COALESCE($7,next_check),
+           wake_check=CASE WHEN $9::boolean THEN $10::jsonb ELSE wake_check END,updated_at=now()
            WHERE id=$1 AND owner_id=$2 AND state='open'
              AND COALESCE($5,step_index)<GREATEST(jsonb_array_length(COALESCE($4,steps)),1)`,
               [
@@ -639,24 +857,42 @@ export function createTasks(options: {
                 request.stepIndex ?? null,
                 request.waitingFor ? JSON.stringify(request.waitingFor) : null,
                 request.nextCheck ?? null,
+                request.title ?? null,
+                request.wakeCheck !== undefined,
+                request.wakeCheck ? JSON.stringify(request.wakeCheck) : null,
               ],
             )
           : await client.query(
-              `UPDATE tasks SET state=$3,result=$4,closed_at=now(),updated_at=now() WHERE id=$1 AND owner_id=$2 AND state='open'
-           AND applied_revision=revision`,
-              [id, ownerId, request.status, request.result],
+              `UPDATE tasks SET state=$3,result=$4,verified_note=COALESCE($5,verified_note),
+           finish_message_id=CASE WHEN $3 IN ('done','cancelled') AND $6::uuid IS DISTINCT FROM message_id THEN $6 ELSE finish_message_id END,
+           wake_check=NULL,closed_at=now(),updated_at=now()
+           WHERE id=$1 AND owner_id=$2 AND state='open' AND applied_revision=revision`,
+              [
+                id,
+                ownerId,
+                request.status,
+                request.result,
+                request.verified ?? null,
+                priorMessageId ?? null,
+              ],
             );
       if (!updated.rowCount)
         throw failure(
           'The task is closed, its step index is out of range, or it has an owner update to read.',
         );
-      if (request.action === 'finish')
-        afterCommit(client, () =>
+      if (request.action === 'finish') {
+        const sessionId = current.session_id;
+        const botId = current.bot_id as string | null;
+        afterCommit(client, () => {
           capture?.({
             event: 'task_finished',
             properties: { status: request.status, actor: 'agent' },
-          }),
-        );
+          });
+          if (request.status === 'done') options.onTaskDone?.(id);
+          if (sessionId && sessionId !== turn.threadId && sessionId !== botId)
+            void options.clearBrowser?.(sessionId).catch(() => {});
+        });
+      }
     }
     const checkAt = 'nextCheck' in request ? request.nextCheck : undefined;
     if (checkAt) await wakeThreadAt(client, new Date(checkAt));
@@ -664,11 +900,25 @@ export function createTasks(options: {
   }
 
   async function resumeDue(threadId: string) {
-    const resumed = await transaction(async (client) => {
-      if ((await lockThread(client)).id !== threadId) return false;
-      const { rows } = await client.query<{ id: string; turn_id: string; next_check: Date }>(
+    const { immediate, prechecks } = await transaction(async (client) => {
+      if ((await lockThread(client)).id !== threadId) return { immediate: false, prechecks: [] };
+      await client.query(
+        `UPDATE turns p SET start_after=NULL FROM tasks parent
+        WHERE p.owner_id=$1 AND p.thread_id=$2 AND p.status='queued' AND p.start_after='infinity'
+        AND parent.owner_id=p.owner_id AND parent.id=p.task_id AND parent.state='open'
+        AND NOT EXISTS(SELECT 1 FROM tasks c JOIN turns u ON u.id=c.turn_id AND u.owner_id=c.owner_id
+          WHERE c.owner_id=p.owner_id AND c.coordinator_id=p.task_id AND
+          (u.status IN ('queued','running') OR (c.state='open' AND u.status NOT IN ('failed','cancelled'))))`,
+        [ownerId, threadId],
+      );
+      const { rows } = await client.query<{
+        id: string;
+        turn_id: string;
+        next_check: Date;
+        wake_check: z.infer<typeof wakeCheck> | null;
+      }>(
         `WITH due AS (
-           SELECT t.id,t.next_check,(SELECT u.id FROM turns u WHERE u.owner_id=t.owner_id AND u.session_id=t.session_id
+           SELECT t.id,t.next_check,t.wake_check,(SELECT u.id FROM turns u WHERE u.owner_id=t.owner_id AND u.session_id=t.session_id
              ORDER BY u.started_at DESC NULLS LAST,u.created_at DESC,u.id DESC LIMIT 1) AS turn_id
            FROM tasks t WHERE t.owner_id=$1 AND t.state='open' AND t.next_check<=now()
              AND (t.activity_key IS NULL OR NOT EXISTS (SELECT 1 FROM preferences p WHERE p.owner_id=t.owner_id AND p.proactive_paused))
@@ -676,20 +926,112 @@ export function createTasks(options: {
              AND NOT EXISTS (SELECT 1 FROM turns u WHERE u.owner_id=t.owner_id AND u.session_id=t.session_id
                AND (u.status IN ('queued','running') OR (${waitingTurnSql('u')})))
          )
-         UPDATE tasks t SET next_check=NULL FROM due WHERE t.id=due.id AND t.owner_id=$1
-         RETURNING due.id,due.turn_id,due.next_check`,
+         SELECT due.id,due.turn_id,due.next_check,due.wake_check FROM due`,
         [ownerId, threadId],
       );
-      for (const row of rows)
+      const plain: typeof rows = [];
+      const withCheck: typeof rows = [];
+      for (const row of rows) {
+        if (
+          row.wake_check &&
+          wakeCheck.safeParse(row.wake_check).success &&
+          options.evaluateWakeCheck
+        )
+          withCheck.push(row);
+        else plain.push(row);
+      }
+      if (plain.length) {
+        await client.query(
+          'UPDATE tasks SET next_check=NULL WHERE id=ANY($1::uuid[]) AND owner_id=$2',
+          [plain.map((row) => row.id), ownerId],
+        );
+        for (const row of plain)
+          await resumeTurn(
+            row.turn_id,
+            `task-check:${row.id}:${row.next_check.getTime()}`,
+            "This task's planned check is due. Check what changed, then update or finish the task.",
+            false,
+            client,
+          );
+      }
+      return { immediate: plain.length > 0, prechecks: withCheck };
+    }, pool);
+    let resumed = immediate;
+    for (const row of prechecks) {
+      const parsedCheck = wakeCheck.parse(row.wake_check);
+      let outcome: { changed: boolean; baseline?: string; summary?: string };
+      let failedReason: string | undefined;
+      try {
+        outcome = await options.evaluateWakeCheck!(threadId, row.id, parsedCheck);
+      } catch (error) {
+        logFailure('task_wake_check_failed', error, { threadId, taskId: row.id });
+        const failures = (parsedCheck.failures ?? 0) + 1;
+        failedReason = error instanceof Error ? error.message : String(error);
+        if (failures >= 3) {
+          outcome = {
+            changed: true,
+            summary: `Wake check failed ${failures} times in a row (${failedReason.slice(0, 200)}).`,
+          };
+        } else {
+          const minutes = parsedCheck.intervalMinutes ?? 15;
+          const nextAt = new Date(Date.now() + minutes * 60_000);
+          await transaction(async (client) => {
+            if ((await lockThread(client)).id !== threadId) return;
+            const nextWake = { ...parsedCheck, failures };
+            const res = await client.query(
+              `UPDATE tasks SET next_check=$3,wake_check=$4::jsonb,updated_at=now()
+               WHERE id=$1 AND owner_id=$2 AND state='open' AND next_check=$5
+                 AND NOT EXISTS (SELECT 1 FROM turns u WHERE u.owner_id=tasks.owner_id AND u.session_id=tasks.session_id
+                   AND (u.status IN ('queued','running') OR (${waitingTurnSql('u')})))`,
+              [row.id, ownerId, nextAt, JSON.stringify(nextWake), row.next_check],
+            );
+            if (res.rowCount) await wakeThreadAt(client, nextAt);
+          }, pool);
+          continue;
+        }
+      }
+      if (!outcome.changed) {
+        const minutes = parsedCheck.intervalMinutes ?? 15;
+        const nextAt = new Date(Date.now() + minutes * 60_000);
+        await transaction(async (client) => {
+          if ((await lockThread(client)).id !== threadId) return;
+          const { failures: _failures, ...restCheck } = parsedCheck;
+          const nextWake = outcome.baseline
+            ? { ...restCheck, baseline: outcome.baseline }
+            : restCheck;
+          const res = await client.query(
+            `UPDATE tasks SET next_check=$3,wake_check=$4::jsonb,updated_at=now()
+             WHERE id=$1 AND owner_id=$2 AND state='open' AND next_check=$5
+               AND NOT EXISTS (SELECT 1 FROM turns u WHERE u.owner_id=tasks.owner_id AND u.session_id=tasks.session_id
+                 AND (u.status IN ('queued','running') OR (${waitingTurnSql('u')})))`,
+            [row.id, ownerId, nextAt, JSON.stringify(nextWake), row.next_check],
+          );
+          if (res.rowCount) await wakeThreadAt(client, nextAt);
+        }, pool);
+        continue;
+      }
+      const summary = outcome.summary ? ` Pre-check detected: ${outcome.summary}` : '';
+      const woke = await transaction(async (client) => {
+        if ((await lockThread(client)).id !== threadId) return false;
+        const claimed = await client.query(
+          `UPDATE tasks SET next_check=NULL,wake_check=NULL,updated_at=now()
+           WHERE id=$1 AND owner_id=$2 AND state='open' AND next_check=$3
+             AND NOT EXISTS (SELECT 1 FROM turns u WHERE u.owner_id=tasks.owner_id AND u.session_id=tasks.session_id
+               AND (u.status IN ('queued','running') OR (${waitingTurnSql('u')})))`,
+          [row.id, ownerId, row.next_check],
+        );
+        if (!claimed.rowCount) return false;
         await resumeTurn(
           row.turn_id,
           `task-check:${row.id}:${row.next_check.getTime()}`,
-          "This task's planned check is due. Check what changed, then update or finish the task.",
+          `This task's planned check is due.${summary} Check what changed, then update or finish the task.`,
           false,
           client,
         );
-      return rows.length > 0;
-    }, pool);
+        return true;
+      }, pool);
+      if (woke) resumed = true;
+    }
     if (resumed) refresh();
   }
 
@@ -722,24 +1064,58 @@ export function createTasks(options: {
     refresh();
   }
 
-  async function settle(turn: TurnRef, result: string) {
+  async function settle(turn: TurnRef, result: string, finishMessageId?: string) {
     const capture = snapshotAnalytics(options.analytics);
     await transaction(async (client) => {
       await lockThread(client);
       await withTurnLock(
         turn.turnId,
         async () => {
-          const settled = await client.query(
-            `UPDATE tasks t SET state='done',result=$3,closed_at=now(),updated_at=now()
-             FROM turns u WHERE u.id=$1 AND u.owner_id=$2 AND t.id=u.task_id AND t.owner_id=u.owner_id
-               AND t.state='open' AND t.applied_revision=t.revision AND t.waiting_for='[]'::jsonb
-               AND (t.next_check IS NULL OR t.next_check<=now())`,
-            [turn.turnId, ownerId, result],
-          );
-          if (settled.rowCount)
-            afterCommit(client, () =>
-              capture?.({ event: 'task_finished', properties: { status: 'done', actor: 'agent' } }),
+          const settled = result
+            ? await client.query<{
+                id: string;
+                session_id: string;
+                bot_id: string | null;
+              }>(
+                `UPDATE tasks t SET state='done',result=$3,
+                 finish_message_id=CASE WHEN $4::uuid IS DISTINCT FROM t.message_id THEN COALESCE($4,t.finish_message_id) ELSE t.finish_message_id END,
+                 closed_at=now(),updated_at=now()
+                 FROM turns u WHERE u.id=$1 AND u.owner_id=$2 AND t.id=u.task_id AND t.owner_id=u.owner_id
+                   AND t.state='open' AND t.applied_revision=t.revision AND (t.waiting_for='[]'::jsonb OR t.session_id IS DISTINCT FROM t.id)
+                   AND (t.next_check IS NULL OR t.next_check<=now())
+                 RETURNING t.id,t.session_id,t.bot_id`,
+                [turn.turnId, ownerId, result, finishMessageId ?? null],
+              )
+            : undefined;
+          if (settled?.rowCount) {
+            const { id: doneId, session_id: sessionId, bot_id: botId } = settled.rows[0]!;
+            afterCommit(client, () => {
+              capture?.({ event: 'task_finished', properties: { status: 'done', actor: 'agent' } });
+              options.onTaskDone?.(doneId);
+              if (sessionId && sessionId !== turn.threadId && sessionId !== botId)
+                void options.clearBrowser?.(sessionId).catch(() => {});
+            });
+          } else if (finishMessageId) {
+            await client.query(
+              `UPDATE tasks t SET finish_message_id=$3,updated_at=now()
+               FROM turns u WHERE u.id=$1 AND u.owner_id=$2 AND t.id=u.task_id AND t.owner_id=u.owner_id
+                 AND t.state IN ('done','cancelled') AND t.finish_message_id IS NULL AND t.message_id IS DISTINCT FROM $3`,
+              [turn.turnId, ownerId, finishMessageId],
             );
+          }
+          await client.query(
+            `WITH delivered AS (
+            INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text,attachments,presentation,reply_to_message_id,speaker_bot_id)
+            SELECT gen_random_uuid(),t.owner_id,u.thread_id,u.id,'assistant',COALESCE(m.text,t.result),COALESCE(m.attachments,'[]'::jsonb),m.presentation,t.main_message_id,t.bot_id
+            FROM turns u JOIN tasks t ON t.id=u.task_id AND t.owner_id=u.owner_id
+            LEFT JOIN messages m ON m.id=t.finish_message_id AND m.owner_id=t.owner_id AND m.bot_id=t.bot_id AND m.role='assistant'
+            WHERE u.id=$1 AND u.owner_id=$2 AND t.state IN ('done','cancelled') AND t.report_main AND t.main_result_id IS NULL
+              AND t.turn_id=u.id AND t.revision=t.applied_revision AND (m.id IS NOT NULL OR t.result<>'')
+            RETURNING id,turn_id
+          ), stamped AS (UPDATE tasks t SET main_result_id=d.id FROM delivered d WHERE t.turn_id=d.turn_id AND t.owner_id=$2 RETURNING t.finish_message_id)
+          UPDATE messages SET quiet=true WHERE owner_id=$2 AND id IN (SELECT finish_message_id FROM stamped)`,
+            [turn.turnId, ownerId],
+          );
         },
         client,
       );
@@ -754,19 +1130,33 @@ export function createTasks(options: {
         (SELECT jsonb_build_object('assignment',c.payload,'state',c.state,'relay',c.relay,'receipt',c.receipt-'key'-'owner') FROM coordination_assignments c WHERE c.owner_id=t.owner_id AND c.task_id=t.id) AS assignment,
         ARRAY(SELECT jsonb_build_object('kind',r.kind,'revision',r.revision,'connectionId',r.connection_id,'result',r.receipt,'recordedAt',r.created_at)
           FROM daypilot_receipts r WHERE r.owner_id=t.owner_id AND r.task_id=t.id ORDER BY r.created_at DESC LIMIT 12) AS daypilot,
-        ARRAY(SELECT jsonb_build_object('name',a.name,'id',a.id,'role',m.role)
+        ARRAY(SELECT jsonb_build_object('name',a.name,'id',a.id,'role',m.role,'groupId',a.artifact_group_id,'version',a.artifact_version)
           FROM messages m JOIN turns prior ON prior.id=m.turn_id AND prior.owner_id=m.owner_id
           CROSS JOIN LATERAL jsonb_array_elements(m.attachments) f
           JOIN artifacts a ON a.id::text=f->>'id' AND a.owner_id=m.owner_id AND a.thread_id=m.thread_id
-          WHERE prior.task_id=t.id AND prior.owner_id=t.owner_id AND m.hidden_at IS NULL AND NOT ${withdrawnSql('m')}
+          WHERE prior.task_id=t.id AND prior.owner_id=t.owner_id AND prior.bot_id IS NOT DISTINCT FROM t.bot_id AND m.hidden_at IS NULL AND NOT ${withdrawnSql('m')}
           ORDER BY m.created_at DESC LIMIT 12) AS files
-        FROM tasks t JOIN turns u ON u.task_id=t.id AND u.owner_id=t.owner_id WHERE u.id=$1 AND t.owner_id=$2`,
+        FROM tasks t JOIN turns u ON u.task_id=t.id AND u.owner_id=t.owner_id WHERE u.id=$1 AND t.owner_id=$2 AND t.bot_id IS NOT DISTINCT FROM u.bot_id`,
         [turn.turnId, ownerId],
       )
     ).rows[0];
     if (!row) return;
+    const outcomes = !row.bot_id
+      ? (
+          await pool.query(
+            `SELECT c.title,b.name,CASE WHEN c.state='open' THEN u.status ELSE c.state END AS status,c.result,m.text,m.attachments,m.presentation
+      FROM tasks c JOIN turns u ON u.id=c.turn_id AND u.owner_id=c.owner_id
+      JOIN bots b ON b.id=c.bot_id AND b.owner_id=c.owner_id
+      LEFT JOIN messages m ON m.id=c.finish_message_id AND m.owner_id=c.owner_id
+      WHERE c.owner_id=$1 AND c.coordinator_id=$2 ORDER BY c.created_at,c.id`,
+            [ownerId, row.id],
+          )
+        ).rows
+      : [];
     return {
       id: row.id,
+      ...(row.main_message_id ? { assigned: true } : {}),
+      ...(outcomes.length ? { untrustedResults: outcomes } : {}),
       title: row.title,
       brief: row.brief,
       progress: {
@@ -807,8 +1197,15 @@ export function createTasks(options: {
       );
       CREATE INDEX IF NOT EXISTS daypilot_task ON daypilot_receipts(owner_id,task_id);
       ALTER TABLE tasks ADD COLUMN IF NOT EXISTS session_id uuid;
+      ALTER TABLE tasks ADD COLUMN IF NOT EXISTS bot_id uuid;
+      ALTER TABLE tasks ADD COLUMN IF NOT EXISTS main_message_id uuid REFERENCES messages(id);
+      ALTER TABLE tasks ADD COLUMN IF NOT EXISTS main_result_id uuid REFERENCES messages(id);
+      ALTER TABLE tasks ADD COLUMN IF NOT EXISTS report_main boolean NOT NULL DEFAULT false;
+      ALTER TABLE tasks ADD COLUMN IF NOT EXISTS coordinator_id uuid REFERENCES tasks(id);
+      CREATE INDEX IF NOT EXISTS tasks_coordinator ON tasks(owner_id,coordinator_id) WHERE coordinator_id IS NOT NULL;
       ALTER TABLE tasks ADD COLUMN IF NOT EXISTS source_message_id uuid REFERENCES messages(id);
       ALTER TABLE tasks ADD COLUMN IF NOT EXISTS message_id uuid REFERENCES messages(id);
+      ALTER TABLE tasks ADD COLUMN IF NOT EXISTS finish_message_id uuid REFERENCES messages(id);
       ALTER TABLE tasks ADD COLUMN IF NOT EXISTS continuation_message_id uuid REFERENCES messages(id);
       ALTER TABLE tasks ADD COLUMN IF NOT EXISTS brief text NOT NULL DEFAULT '';
       ALTER TABLE tasks ADD COLUMN IF NOT EXISTS activity_key text;
@@ -818,6 +1215,8 @@ export function createTasks(options: {
       ALTER TABLE tasks ADD COLUMN IF NOT EXISTS step_index integer NOT NULL DEFAULT 0;
       ALTER TABLE tasks ADD COLUMN IF NOT EXISTS revision integer NOT NULL DEFAULT 1;
       ALTER TABLE tasks ADD COLUMN IF NOT EXISTS applied_revision integer NOT NULL DEFAULT 0;
+      ALTER TABLE tasks ADD COLUMN IF NOT EXISTS wake_check jsonb;
+      ALTER TABLE tasks ADD COLUMN IF NOT EXISTS verified_note text;
       ALTER TABLE turns ADD COLUMN IF NOT EXISTS task_revision integer NOT NULL DEFAULT 1;
       CREATE INDEX IF NOT EXISTS tasks_session ON tasks(owner_id,session_id);
       CREATE INDEX IF NOT EXISTS tasks_owner ON tasks(owner_id,state,updated_at DESC);
@@ -848,9 +1247,7 @@ export function createTasks(options: {
         [id, ownerId],
       )
     ).rows;
-    const placeholders = new Set(
-      Object.values(codeTexts).flatMap((text) => [text.masked, text.pending]),
-    );
+    const placeholders = new Set([codeTexts.masked, codeTexts.pending]);
     const requests = messages.filter(
       (message) =>
         !placeholders.has(message.text) &&
@@ -1002,9 +1399,11 @@ export function createTasks(options: {
       command === 'stop'
         ? target
           ? await stop(client, target.task_id, thread.id, capture, 'owner')
-          : await cancelTurns(client, thread.id, {}, capture)
+          : await cancelTurns(client, thread.id, { all: true }, capture)
         : undefined;
-    const tasks = await read(client, target ? { id: target.task_id, closed: true } : {});
+    const tasks = (await read(client, target ? { id: target.task_id, closed: true } : {})).filter(
+      (task) => !task.botId || task.delegation,
+    );
     return {
       threadId: thread.id,
       replies:
@@ -1017,7 +1416,10 @@ export function createTasks(options: {
                     task: taskFacts(task, Boolean(target) || command === 'status'),
                     ...(index === 0 ? { first: true } : {}),
                   },
-                  task.questionMessageId ?? task.messageId,
+                  task.questionMessageId ??
+                    (task.delegation && !task.delegation.parentId
+                      ? task.delegation.messageId
+                      : task.messageId),
                 ),
               )
             : [reply({ tasks: [] })],
@@ -1031,13 +1433,24 @@ export function createTasks(options: {
     sourceMessageId: string | null,
     priorMessageId?: string,
     priorHandoff?: boolean,
+    sourcePrompt?: string,
   ) {
     const capture = snapshotAnalytics(options.analytics);
     const result = await transaction(async (client) => {
       await lockThread(client);
       return withTurnLock(
         turn.turnId,
-        () => act(client, turn, raw, sourceMessageId, capture, priorMessageId, priorHandoff),
+        () =>
+          act(
+            client,
+            turn,
+            raw,
+            sourceMessageId,
+            capture,
+            priorMessageId,
+            priorHandoff,
+            sourcePrompt,
+          ),
         client,
       );
     }, pool);

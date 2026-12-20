@@ -1,4 +1,5 @@
 import type { Message, Preferences } from '../../shared/contracts';
+import { navigate } from './navigation';
 import { desktopSettingsAvailable } from './desktop';
 import { captureAnalytics } from './analytics';
 
@@ -135,6 +136,7 @@ export async function setBrowserNotifications(
   let notification;
   try {
     notification = new window.Notification('Nod', {
+      silent: true,
       body: 'Notifications are on.',
       icon: new URL('/nod-logo.png', window.location.origin).href,
       tag: key,
@@ -180,8 +182,9 @@ export async function deliverBrowserNotification(
   message: Pick<Message, 'id' | 'createdAt'>,
   isCurrent: () => boolean,
   canDeliver: () => boolean = () => true,
+  botId?: string,
 ) {
-  const key = `nod.browser-notifications.last.${JSON.stringify([ownerId, threadId])}`;
+  const key = `nod.browser-notifications.last.${JSON.stringify(botId ? [ownerId, threadId, botId] : [ownerId, threadId])}`;
   const eligible = () =>
     isCurrent() &&
     canDeliver() &&
@@ -202,6 +205,7 @@ export async function deliverBrowserNotification(
       JSON.stringify({ createdAt: message.createdAt, ids: [...ids, message.id] }),
     );
     const notification = new window.Notification('Nod', {
+      silent: true,
       body: 'Nod has a new reply for you.',
       icon: new URL('/nod-logo.png', window.location.origin).href,
       tag: key,
@@ -214,9 +218,11 @@ export async function deliverBrowserNotification(
       if (!isCurrent()) return;
       window.focus();
       captureAnalytics('notification_opened', { kind: 'reply' });
-      window.dispatchEvent(
-        new CustomEvent('nod:focus-message', { detail: { messageId: message.id } }),
-      );
+      if (botId) navigate(`/bot/${botId}`);
+      else
+        window.dispatchEvent(
+          new CustomEvent('nod:focus-message', { detail: { messageId: message.id } }),
+        );
     };
     return notification;
   };

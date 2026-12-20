@@ -21,25 +21,41 @@ Chat is the main work area. Tasks, schedules, apps, channels and the Vault suppo
 | Show a state with an icon or text, plus its color       | Let color alone carry a state or a safety decision      |
 | Keep statuses, tabs and navigation items clear controls | Style controls as marketing capsules                    |
 
+Use CSS classes for the web interface. Nod imports the Tailwind Preflight reset. The build does not generate utility classes. Keep the styles for each feature with its components. When you load a dialog on demand, load its style sheet at the same time.
+
 ## Color
 
 The palette lives in [`src/web/theme.css`](https://github.com/n8n-io/nod/blob/main/src/web/theme.css). Page styles use its variables. Don't add page-specific colors.
 
-| Role                 | Variable                 | Light                    | Dark                  |
-| -------------------- | ------------------------ | ------------------------ | --------------------- |
-| Canvas               | `--background`           | `--white` (#fafafa)      | `--black` (#191919)   |
-| Sidebar              | `--sidebar`              | #f5f5f5                  | #1f1f1f               |
-| Raised surface       | `--surface`              | `--gray-0` (#fff)        | `--gray-90` (#242424) |
-| Inset surface        | `--surface-inset`        | `--gray-20` (#eaeaea)    | `--gray-85` (#353535) |
-| Main text            | `--foreground`           | `--black`                | `--white`             |
-| Secondary text       | `--text-secondary`       | `--gray-80` (#464646)    | `--gray-30` (#d6d6d6) |
-| Muted text           | `--muted-foreground`     | `--gray-70` (#676767)    | `--gray-40` (#bfbfbf) |
-| Primary action       | `--primary`              | `--brand-pink` (#ff91ac) | `--brand-pink`        |
-| Text on primary      | `--primary-foreground`   | `--black`                | `--black`             |
-| Selected surface     | `--accent-soft`          | `--pink-10` (#ffe8ec)    | `--pink-80` (#5a0026) |
-| Link and focus       | `--link`, `--ring`       | `--pink-70` (#87003c)    | `--brand-pink`        |
-| Sent message         | `--chat-sent`            | `--pink-20` (#ffd0d9)    | `--pink-80`           |
-| Text on sent message | `--chat-sent-foreground` | `--black`                | `--white`             |
+| Role                 | Variable                    | Light                    | Dark                  |
+| -------------------- | --------------------------- | ------------------------ | --------------------- |
+| Page                 | `--color-bg-page`           | #fdfdfd                  | `--black` (#191919)   |
+| Sidebar              | `--color-bg-sidebar`        | `--gray-10` (#f8f8f8)    | #1f1f1f               |
+| Cards, panels        | `--color-bg-raised`         | `--gray-0` (#fff)        | `--gray-90` (#242424) |
+| Menus, dialogs       | `--color-bg-overlay`        | `--gray-0` (#fff)        | `--gray-85` (#353535) |
+| Quiet fill           | `--color-bg-subtle`         | `--gray-15` (#f1f1f1)    | `--gray-90` (#242424) |
+| Strong fill, inset   | `--color-bg-strong`         | `--gray-20` (#eaeaea)    | `--gray-85` (#353535) |
+| Inverse fill         | `--color-bg-inverse`        | `--color-text`           | `--color-text`        |
+| Main text            | `--color-text`              | `--black`                | `--white`             |
+| Secondary text       | `--color-text-secondary`    | `--gray-80` (#464646)    | `--gray-30` (#d6d6d6) |
+| Tertiary text        | `--color-text-tertiary`     | `--gray-70` (#676767)    | `--gray-40` (#bfbfbf) |
+| Placeholder text     | `--color-text-placeholder`  | `--gray-60` (#868686)    | `--gray-50` (#a4a4a4) |
+| Text on inverse fill | `--color-text-inverse`      | `--color-bg-page`        | `--color-bg-page`     |
+| Border base          | `--color-base`              | `--black`                | `--white`             |
+| Control outline      | `--color-border`            | 24% base                 | 24% base              |
+| Divider, card edge   | `--color-border-secondary`  | 12% base                 | 12% base              |
+| Quiet card edge      | `--color-border-tertiary`   | 8% base                  | 8% base               |
+| Faintest line        | `--color-border-quaternary` | 6% base                  | 6% base               |
+| Primary action       | `--primary`                 | `--brand-pink` (#ff91ac) | `--brand-pink`        |
+| Text on primary      | `--primary-foreground`      | `--black`                | `--black`             |
+| Selected surface     | `--accent-soft`             | `--pink-10` (#ffe8ec)    | `--pink-80` (#5a0026) |
+| Link and focus       | `--link`, `--ring`          | `--pink-70` (#87003c)    | `--brand-pink`        |
+| Sent message         | `--chat-sent`               | `--pink-20` (#ffd0d9)    | `--pink-80`           |
+| Text on sent message | `--chat-sent-foreground`    | `--black`                | `--white`             |
+
+Borders mix `--color-base` with transparency, so the same border reads correctly on the page, raised panels and dialogs. Pick a border by strength and don't write a gray step for a line.
+
+In a bot's chat, `.app-shell` carries `data-tone` with its 3D avatar's color, and `src/web/tones.css` derives the accent, link, primary, sent-bubble, selection, focus and pink chart variables from it, while the page and background colors stay neutral. So a chat element follows the bot's color only if it uses these variables: never write `--brand-pink`, a `--pink-*` step or a pink hex in chat UI. Color text and icons with `--accent` or `--link`, not `--primary`, which is a fill and is too light for text in several avatar colors.
 
 Use black text on brand pink. Brand pink text doesn't have enough contrast on a light surface, so light-theme links and keyboard focus use deep pink, `--pink-70`.
 
@@ -56,7 +72,11 @@ Native charts use the [brand's pink and neutral palette](https://guidelines.n8n.
 
 ## Type
 
-The interface uses Geist, and code uses Geist Mono, the same fonts as the n8n editor. Both use the SIL Open Font License and are served locally from `public/fonts`. Use regular weight for body text and medium for headings.
+On macOS, the interface uses the system font, San Francisco. On other systems it uses Inter Variable, which Nod serves from `public/fonts`. Code uses SF Mono in Safari, Menlo in other macOS browsers and the desktop app, and Geist Mono everywhere else. Inter and Geist Mono use the SIL Open Font License. Use regular weight for body text and medium for headings. Use `--font-sans` and `--font-mono` from `src/web/base.css` instead of naming a font.
+
+For web startup, Nod uses a small copy of Geist Mono from `src/web/fonts`. It contains basic Latin characters and common symbols. When a character needs the full font, Nod switches the entire family to that font. This keeps letter spacing consistent within a word. The desktop app uses the full font directly. Browsers download Inter only on systems that don't have the macOS system font.
+
+Let the operating system control font smoothing in the desktop app, the setup window and document previews. Check text at the default zoom level.
 
 | Use                         | Size                   | Line height            |
 | --------------------------- | ---------------------- | ---------------------- |
@@ -100,7 +120,9 @@ The sidebar toggle sits at the middle of its divider. Its rounded panel outline 
 
 ## Tooltips and shortcuts
 
-Use `Button`'s `title` and `shortcut` props for action hints. Wrap other controls in `Tooltip` to share the same surface, spacing, and keyboard hint style.
+Use `Button`'s `title` and `shortcut` props for action hints. Wrap other controls in `Tooltip` to share the same surface, spacing, and keyboard hint style. Tooltips appear 500 ms after the pointer rests on a control and disappear as soon as it leaves, with no fade in either direction.
+
+Set the `disabled` prop on `Tooltip` while its menu or panel is open. Check that the microphone hint stays clear of the actions on a small screen.
 
 Show hints after 100 ms of pointer hover or immediately on keyboard focus. Only show shortcuts that work on the current platform. Keep essential instructions visible without hovering.
 
@@ -110,9 +132,15 @@ Use `isPrimaryModifier` for Command on macOS and Control on Windows and Linux. G
 
 Use `Tabs` for switching between related panels. Apps and workbook sheets use pills; Settings and diagnostics use the underline variant. The component owns selection, focus and arrow-key navigation. Pages own the content and can refuse a tab change while an edit needs saving. Keep page-specific tab styles to layout and spacing.
 
-Use `ActionMenu` for a button that opens a list of actions or choices. It shares menu spacing, selection, disabled states, keyboard navigation, dismissal and focus return. Message and microphone menus reuse its surface, items and navigation while keeping their own context-click, recording and permission behavior.
+Use `ActionMenu` for a button that opens a list of actions or choices. It shares menu spacing, selection, disabled states, keyboard navigation, dismissal and focus return. Menus that open from somewhere other than one button, such as the message, microphone and voice menus, build on `useActionMenu`, `ActionMenuPopup` and `ActionMenuItem` so they keep the same Tab, Escape and focus-return rules while adding their own context-click, recording, search and permission behavior.
 
-Keep searchable selection in `SearchPicker`. Form popovers, editor tools, emoji pickers and native system menus retain their own interaction rules.
+Use `ToggleGroup` and `Toggle` from `ui.tsx` for a row of pressed buttons, such as view switches and filters. Tab lands on the pressed button and the arrow keys move along the row. Use a Base UI `RadioGroup` only when choosing an option doesn't send or move on right away, since its arrow keys pick as they move.
+
+Short confirmations that leave on their own, such as a saved schedule or sent feedback, use a Base UI `Toast` manager, so they pause while hovered or focused and F6 reaches them. Notices that stay until the person acts, such as desktop updates, remain status panels.
+
+Confirm a delete, disconnect, reset or discard with `AlertDialog` and `DialogContent` from `ui.tsx`. A click outside doesn't dismiss it, so the person answers with a button or Escape.
+
+Use `Select` from `ui.tsx` for a short list where one option is picked, and place it in a `Field` so its label and hint reach the trigger. Keep searchable selection in `SearchPicker`. Form popovers, editor tools, emoji pickers and native system menus retain their own interaction rules.
 
 <details>
 <summary>Rules for each surface</summary>
@@ -147,9 +175,13 @@ flowchart TD
   checks --> report[Report UI and live<br/>checks separately]:::go
 ```
 
+- Run `pnpm style-guide`, or open `/style-guide.html` while `pnpm dev` runs, to see the colour tokens and every shared component with its variants and its hover, focus, pressed and disabled states, in light and dark. The style guide lives in `src/web/style-guide` and uses made-up data. Add a component or variant there when you add one to `src/web/components`. Production builds only include `index.html`, `chat.html` and `access.html`, so the style guide never ships.
 - Check light and dark themes at desktop and phone sizes.
 - Open menus and dialogs. Check selected tabs, keyboard focus, disabled controls, long text, tables and errors.
 - Check empty and populated states.
+- Check that you can scroll to the setup buttons in a short desktop window.
+- Save a region and check that focus returns to the picker. Open the time zone list and press Tab. The list must close and focus must move to the next control. Check that the list includes UTC and the saved time zone.
+- Use `trackResize` from `src/web/lib/track-resize.ts` for panel handles. Check the arrow keys and drag the handle. If the pointer loses capture, the panel must save the width only once.
 - Confirm the fonts load, text contrast holds and the page doesn't scroll sideways.
 - Run `pnpm run check`, `pnpm run test:integration` and `pnpm run build`. Add screenshots with synthetic data to your pull request.
 

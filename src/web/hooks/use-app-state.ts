@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import type { Activity, AppState } from '../../shared/contracts';
 import { api, errorMessage, post } from '../lib/api';
-import { initialStreamState, streamReducer } from '../lib/streams';
+import { initialStreamState, streamReducer, type StreamDelta } from '../lib/streams';
+import { sessionStore } from '../lib/session';
 import { pageDataCache } from '../lib/page-data-cache';
 import { subscribeAppEvents } from '../lib/app-events';
 import { feedbackClient } from '../lib/feedback-client';
@@ -14,6 +15,7 @@ export function useAppState(accountId?: string) {
   const [connected, setConnected] = useState(false);
   const requestVersion = useRef(0);
   const threadId = useRef('');
+  const revision = useRef<string | undefined>(undefined);
   const retiredThreads = useRef(new Set<string>());
   const resetRequest = useRef<Promise<string> | null>(null);
   const active = useRef(false);
@@ -21,6 +23,18 @@ export function useAppState(accountId?: string) {
   const activitySeen = useRef(0);
   const stateRequestDone = useRef<Promise<void> | null>(null);
   const nextRefresh = useRef<Promise<void> | null>(null);
+  const pendingDeltas = useRef(new Map<string, StreamDelta>());
+  const flushFrame = useRef<number | null>(null);
+  const flushDeltas = useCallback(() => {
+    if (flushFrame.current !== null) {
+      cancelAnimationFrame(flushFrame.current);
+      flushFrame.current = null;
+    }
+    if (!pendingDeltas.current.size) return;
+    const items = [...pendingDeltas.current.values()];
+    pendingDeltas.current.clear();
+    dispatchStream({ type: 'deltas', items });
+  }, []);
   const cancelStateRead = useCallback(() => {
     stateRequest.current?.abort();
     stateRequest.current = null;
@@ -36,6 +50,7 @@ export function useAppState(accountId?: string) {
       requestVersion.current++;
     }
     threadId.current = next;
+    flushDeltas();
     dispatchStream({ type: 'thread', threadId: next });
     setState((current) =>
       current && current.threadId !== next
@@ -72,11 +87,14 @@ export function useAppState(accountId?: string) {
     stateRequest.current = controller;
     const request = (async () => {
       try {
-        const next = await api<AppState>('/api/state', { signal });
+        const initial = version === 1 ? sessionStore.takeInitialState(accountId) : undefined;
+        const next = initial ?? (await api<AppState>('/api/state', { signal }));
         if (!active.current || controller.signal.aborted || version !== requestVersion.current)
           return;
         if (retiredThreads.current.has(next.threadId)) return;
+        revision.current = next.eventRevision;
         advanceThread(next.threadId);
+        flushDeltas();
         dispatchStream({
           type: 'persisted',
           threadId: next.threadId,
@@ -86,6 +104,7 @@ export function useAppState(accountId?: string) {
           discardedTurnIds: next.turns
             .filter((turn) => turn.status === 'failed' || turn.status === 'cancelled')
             .map((turn) => turn.id),
+          activeBotIds: (next.bots ?? []).map((bot) => bot.id),
         });
         setState((current) =>
           current && activitySeen.current !== seen ? { ...next, activity: current.activity } : next,
@@ -104,16 +123,17 @@ export function useAppState(accountId?: string) {
     })();
     stateRequestDone.current = request;
     return request;
-  }, [advanceThread]);
+  }, [accountId, advanceThread, flushDeltas]);
 
   const resetConversation = useCallback(
-    (expectedThreadId: string) => {
+    (expectedThreadId: string, forget = false) => {
       if (resetRequest.current) return resetRequest.current;
       const request = (async () => {
         requestVersion.current++;
         cancelStateRead();
         const result = await post<{ ok: true; threadId: string }>('/api/conversation/reset', {
           threadId: expectedThreadId,
+          ...(forget ? { forget } : {}),
         });
         if (typeof result.threadId !== 'string' || !result.threadId)
           throw new Error('The conversation could not be restarted. Try again.');
@@ -137,15 +157,32 @@ export function useAppState(accountId?: string) {
     active.current = true;
     let subscribed = true;
     let activityWithoutScheduleRuns = '[]';
-    void refresh();
+    const queueDelta = (delta: StreamDelta) => {
+      const key = `${delta.threadId ?? ''}\0${delta.turnId}\0${delta.streamId ?? ''}`;
+      const existing = pendingDeltas.current.get(key);
+      if (existing) {
+        existing.text += delta.text;
+        if (delta.done) existing.done = true;
+      } else {
+        pendingDeltas.current.set(key, { ...delta });
+      }
+      if (delta.done) {
+        flushDeltas();
+        return;
+      }
+      if (flushFrame.current === null) flushFrame.current = requestAnimationFrame(flushDeltas);
+    };
+    revision.current = undefined;
+    const initialRead = refresh();
+    let joining = true;
     const closeEvents = subscribeAppEvents(accountId, {
       open() {
         if (!subscribed) return;
         setConnected(true);
-        void refresh();
       },
       error() {
         if (!subscribed || !active.current) return;
+        joining = false;
         setConnected(false);
       },
       message(event) {
@@ -153,8 +190,10 @@ export function useAppState(accountId?: string) {
         try {
           const data = JSON.parse(event.data) as {
             type: string;
+            eventRevision?: string;
             threadId?: string;
             turnId?: string;
+            botId?: string | null;
             text?: string;
             streamId?: string;
             done?: boolean;
@@ -165,16 +204,28 @@ export function useAppState(accountId?: string) {
             setState((current) => (current ? { ...current, activity } : current));
             activitySeen.current++;
             const taskRelatedActivity = JSON.stringify(
-              activity.filter((item) => item.taskId || !item.runId),
+              activity.filter((item) => Boolean(item.taskId)),
             );
             if (taskRelatedActivity !== activityWithoutScheduleRuns) {
               activityWithoutScheduleRuns = taskRelatedActivity;
               pageDataCache.revalidateActive('/api/tasks');
             }
           }
+          if (data.type === 'trace' && typeof data.turnId === 'string')
+            window.dispatchEvent(new CustomEvent('nod:trace', { detail: { turnId: data.turnId } }));
+          if (data.type === 'chrome') {
+            pageDataCache.revalidateActive('/api/chrome-browser');
+            window.dispatchEvent(new CustomEvent('nod:chrome'));
+          }
           if (data.type === 'refresh') {
             pageDataCache.revalidateActive();
-            void refresh();
+            const expected = data.eventRevision;
+            if (joining && expected) {
+              void initialRead.then(() => {
+                if (subscribed && revision.current !== expected) void refresh();
+              });
+            } else void refresh();
+            joining = false;
           }
           if (
             data.type === 'delta' &&
@@ -186,10 +237,10 @@ export function useAppState(accountId?: string) {
               if (!retiredThreads.current.has(data.threadId)) void refresh();
               return;
             }
-            dispatchStream({
-              type: 'delta',
+            queueDelta({
               threadId: data.threadId,
               turnId: data.turnId,
+              botId: typeof data.botId === 'string' ? data.botId : null,
               text: typeof data.text === 'string' ? data.text : '',
               ...(typeof data.streamId === 'string' ? { streamId: data.streamId } : {}),
               done: data.done === true,
@@ -204,11 +255,16 @@ export function useAppState(accountId?: string) {
     return () => {
       active.current = false;
       subscribed = false;
+      if (flushFrame.current !== null) {
+        cancelAnimationFrame(flushFrame.current);
+        flushFrame.current = null;
+      }
+      pendingDeltas.current.clear();
       requestVersion.current++;
       cancelStateRead();
       closeEvents();
     };
-  }, [refresh, advanceThread, cancelStateRead, accountId]);
+  }, [refresh, advanceThread, cancelStateRead, flushDeltas, accountId]);
 
   useEffect(() => {
     feedbackClient.savedMessages = state ? state.messages.length : null;
@@ -221,8 +277,19 @@ export function useAppState(accountId?: string) {
     };
   }, [state]);
 
-  const streams = Object.fromEntries(
-    Object.entries(streamState.active).map(([id, stream]) => [id, stream.text]),
+  const persistBotStreams = useCallback(
+    (botId: string, messages: AppState['messages'], settledTurnIds: string[]) => {
+      flushDeltas();
+      dispatchStream({
+        type: 'persisted',
+        botId,
+        streamIds: messages.flatMap((message) => (message.streamId ? [message.streamId] : [])),
+        discardedTurnIds: settledTurnIds,
+      });
+    },
+    [flushDeltas],
   );
-  return { state, streams, error, connected, refresh, resetConversation };
+
+  const streams = streamState.active;
+  return { state, streams, error, connected, refresh, resetConversation, persistBotStreams };
 }

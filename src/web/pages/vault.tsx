@@ -1,40 +1,22 @@
-import { PageTitle } from '../components/page-title';
-import { useEffect, useRef, useState } from 'react';
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { ActionMenu, ActionMenuItem } from '../components/action-menu';
 import { ChevronRight, CreditCard, Globe, Import, KeyRound, Plus } from '../components/icons';
-import type { VaultListEntry, VaultSession } from '../../shared/contracts';
+import type { VaultListEntry } from '../../shared/contracts';
 import { usePageData } from '../hooks/use-page-data';
 import { usePhone } from '../hooks/use-phone';
 import { VaultDetails } from '../components/vault-details';
-import { VaultSessionDetails, VaultSiteAccess } from '../components/vault-site';
+import { VaultSiteAccess } from '../components/vault-site';
 import { VaultEntryIcon, VaultSurface } from '../components/vault-surface';
 import { formatCardExpiry, VaultItemForm } from '../components/vault-item-form';
 import { VaultCardPayments } from '../components/vault-card';
 import { VaultImportDialog } from '../components/vault-import-dialog';
 import { originLabel } from '../lib/vault-name';
-import { cn } from '../lib/utils';
+import { clsx as cn } from 'clsx';
 import { Loading, Notice, SearchField } from '../components/ui';
 
-type VaultItem = VaultListEntry | VaultSession;
-
-const sessionLabels: Record<VaultSession['state'], string> = {
-  saved: 'Saved session',
-  needs_sign_in: 'Sign-in needed',
-  pending: 'Sign-in not finished',
-  disconnecting: 'Signing out…',
-};
-
-export function vaultItems(entries: VaultListEntry[], sessions: VaultSession[]): VaultItem[] {
-  const logins = new Set(
-    entries.flatMap((entry) => (entry.kind === 'login' && !entry.unreadable ? [entry.origin] : [])),
-  );
-  return [...entries, ...sessions.filter((session) => !logins.has(session.origin))];
-}
-
-function subtitle(item: VaultItem) {
+function subtitle(item: VaultListEntry) {
   if (item.kind === 'card')
     return `${item.brand} •••• ${item.last4} · ${formatCardExpiry(item.expiryMonth, item.expiryYear)}`;
-  if (item.kind === 'session') return `${originLabel(item.origin)} · ${sessionLabels[item.state]}`;
   if (item.unreadable) return 'Can’t be opened';
   return item.username || originLabel(item.origin);
 }
@@ -48,7 +30,7 @@ function requested() {
   } as const;
 }
 
-export function Vault({ hidden = false, onAsk }: { hidden?: boolean; onAsk?(text: string): void }) {
+export function Vault({ hidden = false }: { hidden?: boolean }) {
   const {
     data: entries,
     error: loadError,
@@ -56,7 +38,6 @@ export function Vault({ hidden = false, onAsk }: { hidden?: boolean; onAsk?(text
     refresh,
     update,
   } = usePageData<VaultListEntry[]>('/api/vault');
-  const sessions = usePageData<VaultSession[]>('/api/vault/sessions');
   const phone = usePhone();
   const [request] = useState(requested);
   const [query, setQuery] = useState('');
@@ -71,20 +52,44 @@ export function Vault({ hidden = false, onAsk }: { hidden?: boolean; onAsk?(text
   const newTrigger = useRef<HTMLButtonElement>(null);
   const openingDialog = useRef(false);
   const returnFromImportMenu = useRef(false);
-  const items = vaultItems(entries ?? [], sessions.data ?? []);
-  const empty = Boolean(entries && sessions.data) && !items.length;
-  const split = !phone && !empty;
-  const search = query.trim().toLowerCase();
-  const visible = items
-    .filter(
-      (item) =>
-        !search ||
-        [item.label, subtitle(item), item.kind === 'card' ? '' : originLabel(item.origin)]
-          .join(' ')
-          .toLowerCase()
-          .includes(search),
-    )
-    .sort((a, b) => a.label.localeCompare(b.label));
+  const items = entries ?? [];
+  const empty = Boolean(entries) && !items.length;
+  const [root, setRoot] = useState<HTMLDivElement | null>(null);
+  const [narrow, setNarrow] = useState(false);
+  useEffect(() => {
+    if (!root || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry.contentRect.width) setNarrow(entry.contentRect.width < 640);
+    });
+    observer.observe(root);
+    return () => observer.disconnect();
+  }, [root]);
+  const split = !phone && !narrow && !empty;
+  const deferredQuery = useDeferredValue(query);
+  const indexed = useMemo(
+    () =>
+      [...items]
+        .sort((a, b) => a.label.localeCompare(b.label))
+        .map((item) => ({
+          item,
+          haystack: [
+            item.label,
+            subtitle(item),
+            item.kind === 'card' ? '' : originLabel(item.origin),
+          ]
+            .join(' ')
+            .toLowerCase(),
+        })),
+    [items],
+  );
+  const search = deferredQuery.trim().toLowerCase();
+  const visible = useMemo(
+    () =>
+      search
+        ? indexed.filter((entry) => entry.haystack.includes(search)).map((entry) => entry.item)
+        : indexed.map((entry) => entry.item),
+    [indexed, search],
+  );
   const selected =
     items.find((item) => item.id === selectedId) ??
     (selectedId === undefined && split && !adding ? visible[0] : undefined);
@@ -129,14 +134,14 @@ export function Vault({ hidden = false, onAsk }: { hidden?: boolean; onAsk?(text
     void refresh();
   }
 
-  function open(item: VaultItem) {
+  function open(item: VaultListEntry) {
     setAdding(null);
     setChosen(true);
     setSelectedId(item.id);
   }
 
   function closeDetail() {
-    if (split) return;
+    if (split) return false;
     if (backToUsage) {
       setChosen(false);
       setSelectedId(null);
@@ -171,20 +176,14 @@ export function Vault({ hidden = false, onAsk }: { hidden?: boolean; onAsk?(text
           )
         : undefined;
     const next =
-      remaining?.find((value) => value.kind === 'login' && !value.unreadable) ??
-      (entry?.kind === 'login'
-        ? sessions.data?.find((value) => value.origin === entry.origin)
-        : undefined) ??
-      remaining?.[0];
+      remaining?.find((value) => value.kind === 'login' && !value.unreadable) ?? remaining?.[0];
     update((current) => current?.filter((value) => value.id !== id) ?? current);
-    sessions.update((current) => current?.filter((value) => value.id !== id) ?? current);
     returnTo.current = next?.id ?? 'new';
     setSelectedId(next?.id ?? null);
     void refresh();
-    void sessions.refresh();
   }
 
-  function row(item: VaultItem) {
+  function row(item: VaultListEntry) {
     const current = split && selected?.id === item.id;
     return (
       <button
@@ -196,11 +195,7 @@ export function Vault({ hidden = false, onAsk }: { hidden?: boolean; onAsk?(text
         onClick={() => open(item)}
       >
         <span className="vault-item-icon" aria-hidden="true">
-          {item.kind === 'session' ? (
-            <Globe size={24} />
-          ) : (
-            <VaultEntryIcon entry={item} size={24} />
-          )}
+          <VaultEntryIcon entry={item} size={24} />
         </span>
         <span className="vault-item-text">
           <strong>{item.label}</strong>
@@ -210,9 +205,6 @@ export function Vault({ hidden = false, onAsk }: { hidden?: boolean; onAsk?(text
       </button>
     );
   }
-
-  const sessionsFor = (origin: string) =>
-    sessions.data?.filter((value) => value.origin === origin) ?? [];
 
   const detail = adding ? (
     <VaultSurface
@@ -233,16 +225,6 @@ export function Vault({ hidden = false, onAsk }: { hidden?: boolean; onAsk?(text
         }}
       />
     </VaultSurface>
-  ) : selected?.kind === 'session' ? (
-    <VaultSessionDetails
-      key={selected.id}
-      session={selected}
-      autoFocus={chosen && selectedId === selected.id}
-      backLabel={backToUsage ? 'Usage' : 'Vault'}
-      onClose={closeDetail}
-      onRemoved={removed}
-      onAsk={onAsk}
-    />
   ) : selected ? (
     <VaultDetails
       key={selected.id}
@@ -259,16 +241,7 @@ export function Vault({ hidden = false, onAsk }: { hidden?: boolean; onAsk?(text
     >
       {() => (
         <>
-          {selected.kind === 'login' && (
-            <VaultSiteAccess
-              origin={selected.origin}
-              sessions={sessionsFor(selected.origin)}
-              onSessionRemoved={(id) =>
-                sessions.update((current) => current?.filter((value) => value.id !== id) ?? current)
-              }
-              onAsk={onAsk}
-            />
-          )}
+          {selected.kind === 'login' && <VaultSiteAccess origin={selected.origin} />}
           {selected.kind === 'card' && <VaultCardPayments cardId={selected.id} />}
         </>
       )}
@@ -277,6 +250,7 @@ export function Vault({ hidden = false, onAsk }: { hidden?: boolean; onAsk?(text
 
   return (
     <div
+      ref={setRoot}
       className={cn(
         'content-page secondary-page vault-page',
         split && 'is-split',
@@ -286,18 +260,16 @@ export function Vault({ hidden = false, onAsk }: { hidden?: boolean; onAsk?(text
     >
       {!pageMode && (
         <header className="page-heading secondary-heading">
-          <PageTitle path="/vault" />
           <div className="secondary-heading-actions">
             <ActionMenu
               label="Add to Vault"
               open={menu}
-              onOpenChange={setMenu}
-              contentClassName="vault-new-menu"
-              onCloseAutoFocus={(event) => {
-                if (!openingDialog.current) return;
-                openingDialog.current = false;
-                event.preventDefault();
+              onOpenChange={(next) => {
+                if (next) openingDialog.current = false;
+                setMenu(next);
               }}
+              contentClassName="vault-new-menu"
+              finalFocus={() => !openingDialog.current}
               trigger={
                 <button ref={newTrigger} type="button" className="button button-primary button-sm">
                   <Plus size={16} aria-hidden="true" />
@@ -329,14 +301,6 @@ export function Vault({ hidden = false, onAsk }: { hidden?: boolean; onAsk?(text
         </header>
       )}
       {loadError && <Notice>{loadError}</Notice>}
-      {sessions.error && (
-        <Notice>
-          {sessions.error}{' '}
-          <button type="button" onClick={() => void sessions.refresh()}>
-            Try again
-          </button>
-        </Notice>
-      )}
       <div className="vault-layout">
         {!pageMode && empty && (
           <div className="statement vault-start">
@@ -387,8 +351,8 @@ export function Vault({ hidden = false, onAsk }: { hidden?: boolean; onAsk?(text
               aria-label="Search logins and cards"
               onChange={(event) => setQuery(event.target.value)}
             />
-            {!entries || (!sessions.data && !sessions.error) ? (
-              (loading || sessions.loading) && <Loading label="Opening logins and cards…" />
+            {!entries ? (
+              loading && <Loading label="Opening logins and cards…" />
             ) : visible.length ? (
               <div className="vault-items">{visible.map(row)}</div>
             ) : (

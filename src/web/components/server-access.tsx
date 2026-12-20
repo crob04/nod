@@ -1,7 +1,8 @@
 import { useState, type FormEvent } from 'react';
-import { apiResponse, responseError } from '../lib/api';
-import { NodGlyph } from './motion';
-import { Button, Field, Input, Notice } from './ui';
+import { EyeOff } from 'lucide-react';
+import { connectToServer, sessionStore } from '../lib/session';
+import { BrandMark } from './brand';
+import { Button, Field, Input, Notice } from './controls';
 
 export function ServerAccess({ onConnected }: { onConnected(): Promise<boolean> }) {
   const [key, setKey] = useState('');
@@ -12,42 +13,31 @@ export function ServerAccess({ onConnected }: { onConnected(): Promise<boolean> 
     if (busy || !key.trim()) return;
     setBusy(true);
     setError('');
-    try {
-      const response = await apiResponse('/api/access', {
-        method: 'POST',
-        redirect: 'error',
-        body: JSON.stringify({ key: key.trim() }),
-      });
-      if (!response.ok) {
-        const { message } = await responseError(response);
-        setError(
-          response.status === 401
-            ? 'Check your token and try again.'
-            : `Could not connect (HTTP ${response.status}): ${message.length > 200 ? `${message.slice(0, 199)}…` : message}`,
-        );
-        return;
-      }
-      if (!(await onConnected())) throw new Error('The server session could not be opened.');
-      setKey('');
-    } catch {
-      setError('Could not connect. Try again.');
-    } finally {
-      setBusy(false);
-    }
+    const failure = await connectToServer(key, onConnected);
+    if (failure) setError(failure);
+    else setKey('');
+    setBusy(false);
   }
   return (
     <main className="server-access-page">
       <form
+        method="post"
         className="server-access"
         aria-labelledby="server-access-title"
         onSubmit={(event) => void connect(event)}
       >
         <header className="server-access-header">
-          <NodGlyph size={72} mode="still" />
+          <BrandMark />
           <h1 id="server-access-title">Connect to Nod</h1>
-          <p>Enter your server’s token to open your assistant.</p>
+          <p>
+            This server runs your assistant. Every browser and app you connect to it shares the same
+            chats, files and connected apps.
+          </p>
         </header>
-        <Field label="Authentication token">
+        <Field
+          label="Authentication token"
+          hint="On a self-hosted server, find NOD_AUTH_TOKEN in its .env file. For a local source install, use the access link printed when Nod starts."
+        >
           <Input
             type="password"
             autoComplete="current-password"
@@ -63,9 +53,33 @@ export function ServerAccess({ onConnected }: { onConnected(): Promise<boolean> 
           {busy ? 'Connecting…' : 'Connect'}
         </Button>
         <p className="server-access-note">
-          Your chats, files and connected apps stay on this server.
+          Keep this token private. It gives full access to your assistant.{' '}
+          <a
+            className="ob-link"
+            href="https://nod.n8n.io/docs/deploy/self-host/"
+            target="_blank"
+            rel="noreferrer"
+          >
+            Read the self-host guide
+          </a>
         </p>
       </form>
     </main>
+  );
+}
+
+export function AccessTemplate() {
+  return (
+    <>
+      <template id="access">
+        <ServerAccess onConnected={sessionStore.refresh} />
+      </template>
+      <template id="hide-token">
+        <EyeOff size={18} aria-hidden="true" />
+      </template>
+      <template id="access-error">
+        <Notice>{null}</Notice>
+      </template>
+    </>
   );
 }

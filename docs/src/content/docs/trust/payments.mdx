@@ -13,7 +13,7 @@ Nod can complete a checkout with a card saved in Vault, but only after you appro
 
 <Steps>
 
-1. Open **Vault**, select **Add**, then **Payment card**.
+1. Open **Settings > Vault**, select **Add**, then **Payment card**.
 2. Enter a **Name**, the **Cardholder name**, **Card number** and **Expiry date**.
 3. Select **Save**. Saving a card doesn't approve any payment.
 
@@ -27,7 +27,7 @@ If Nod reaches a checkout and you have no card saved, select its add-card action
 
 ## Approve one payment
 
-When Nod has filled in the rest of the checkout, it prepares one payment request. Before you see it, the browser reads the real origin of each card field. The request is bound to:
+Before checkout, Nod confirms your delivery address unless you gave it, saved it in memory, or have an unambiguous address saved in your signed-in shop account. Once Nod has filled in the rest of the checkout, it prepares one payment request. Before you see it, the browser reads the real origin of each card field. The request is bound to:
 
 | Bound to                 | What it means                                                 |
 | ------------------------ | ------------------------------------------------------------- |
@@ -69,9 +69,12 @@ sequenceDiagram
 ## When Nod never pays
 
 - With an expired, replaced or already-used request.
+- When a payment frame navigates to a different site while Nod inspects the card fields before approval. Nod stops without entering card details and reports that the card form moved.
+- When Nod sees a new amount on the checkout page after you approved, or the same amount more often, for example a card surcharge or currency conversion added while the card was entered or while the page finished updating before submission. The card details are on the page by then, but Nod doesn't submit it.
+- When it can't read the checkout page's text to check its amounts.
 
 :::caution[Limits]
-A saved card can't make your card issuer enforce the amount or the shop. Nod binds its own operation, but a website can still change the cart. Saving a card in Vault isn't a PCI DSS compliance claim.
+A saved card can't make your card issuer enforce the amount or the shop. Nod binds its own operation and, before it submits, checks the amounts written with a currency symbol or code in the main page's visible text. It doesn't see amounts inside payment frames or images or without a currency marker, or a change made in the instant between its last read and the submission. A website can still charge a different amount than it shows, or change the cart after submission. Saving a card in Vault isn't a PCI DSS compliance claim.
 :::
 
 ## Where this is enforced

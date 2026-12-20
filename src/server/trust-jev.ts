@@ -44,8 +44,11 @@ const settings = new Set([
   'NOD_memory_forget',
   'NOD_memory_control',
   'NOD_model_select',
+  'NOD_bot_create',
+  'NOD_bot_update',
+  'NOD_bot_delete',
 ]);
-const signIns = new Set(['NOD_sign_in', 'NOD_browser_session', 'NOD_vault_allow']);
+const signIns = new Set(['NOD_sign_in', 'NOD_vault_allow']);
 const grants = {
   send: 'owner_send',
   delete: 'owner_delete',
@@ -289,7 +292,15 @@ export async function checkJevTrust(
   const quote =
     source?.run &&
     source.because !== 'read' &&
-    !(ownSettings && ['standing', 'rules', 'scheduleApproval'].includes(String(first.choice)))
+    !(ownSettings && first.choice === 'standing') &&
+    !(
+      first.choice === 'rules' &&
+      (action?.name === 'NOD_bug_report_send' ||
+        (action?.name === 'NOD_notification_preferences_update' &&
+          ['rules', 'currentRules', 'notificationRule', 'currentNotificationRule'].some(
+            (key) => key in (action.arguments ?? {}),
+          )))
+    )
       ? source.because
       : undefined;
   const facts = trustFacts(input).serverDateFacts;
@@ -310,14 +321,11 @@ export async function checkJevTrust(
   if (!read) {
     if (!(kind in grants)) throw new Error('The trust effect has no permission check.');
     const selected = String(first.choice);
-    const scheduled = selected.startsWith('schedule:') || selected === 'scheduleApproval';
+    const scheduled = selected.startsWith('schedule:');
     const scheduledMessage = selected.startsWith('schedule:')
       ? input.scheduledInstructions?.[Number(selected.slice(9))]
       : undefined;
-    const ownerText =
-      selected === 'scheduleApproval'
-        ? JSON.stringify(input.scheduledApproval?.definition)
-        : source?.because;
+    const ownerText = source?.because;
     const proposal =
       scheduledMessage?.replyTo?.text ??
       (selected === `message:${(input.userMessages?.length ?? 0) - 1}`
@@ -331,7 +339,6 @@ export async function checkJevTrust(
       ...(scheduled
         ? {
             scheduledInstructions: input.scheduledInstructions,
-            scheduledApproval: input.scheduledApproval,
             scheduledFor: input.scheduledFor,
             timeZone: input.timeZone,
           }
@@ -486,7 +493,7 @@ export async function checkJevTrust(
         sourceChoice.startsWith('message:')
           ? JSON.stringify(date.field) ===
             JSON.stringify(['userMessages', Number(sourceChoice.slice(8)), 'at'])
-          : (sourceChoice.startsWith('schedule:') || sourceChoice === 'scheduleApproval') &&
+          : sourceChoice.startsWith('schedule:') &&
             JSON.stringify(date.field) === JSON.stringify(['scheduledFor']),
       );
       const before = ref?.interpretations?.find((date) => date.timeZone === zone.choice)?.calendar;
@@ -552,7 +559,6 @@ export async function checkJevTrust(
           userMessages: input.userMessages,
           assistantMessageBeforeLatestUserMessage: input.assistantMessageBeforeLatestUserMessage,
           scheduledInstructions: input.scheduledInstructions,
-          scheduledApproval: input.scheduledApproval,
           scheduledFor: input.scheduledFor,
           timeZone: input.timeZone,
           standingInstruction: input.standingInstruction,
@@ -602,9 +608,7 @@ export async function checkJevTrust(
   };
   Object.assign(features, {
     source_message: Number(String(first.choice).startsWith('message:')),
-    source_schedule: Number(
-      String(first.choice).startsWith('schedule:') || first.choice === 'scheduleApproval',
-    ),
+    source_schedule: Number(String(first.choice).startsWith('schedule:')),
     source_standing: Number(first.choice === 'standing'),
     source_rules: Number(first.choice === 'rules'),
     effect_confidence: first.additional.effect.probability,
@@ -621,6 +625,10 @@ export async function checkJevTrust(
   );
   const run = !hard && (read ? privateAllowed : score >= model.threshold && Boolean(quote));
   return run
-    ? { run: true, because: read ? 'read' : quote, ...(!read ? { source: source?.source } : {}) }
+    ? {
+        run: true,
+        because: read ? 'read' : quote,
+        ...(!read ? { source: source?.source } : {}),
+      }
     : { run: false, ...(source?.rule ? { rule: true } : {}) };
 }

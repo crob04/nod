@@ -11,22 +11,24 @@ const routes = new Set([
   '/prepared',
   '/usage',
   '/vault',
+  '/artifacts',
   '/settings',
   '/browser',
-  '/credentials',
   '/payments',
 ]);
 
 export function analyticsRoute(value: string) {
   try {
     const path = new URL(value, `https://${analyticsHost}`).pathname.replace(/\/$/, '') || '/';
-    if (/^\/(?:vault|credentials)\/[^/]+$/.test(path)) return '/credentials';
     if (/^\/payments\/[^/]+$/.test(path)) return '/payments';
     if (preparedWorkId(path)) return '/prepared';
+    if (/^\/bot\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(path))
+      return '/';
     if (
       [
         '/settings/models',
         '/settings/memory',
+        '/settings/skills',
         '/settings/computer-use',
         '/settings/notifications',
         '/settings/voice',

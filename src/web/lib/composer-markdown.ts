@@ -1,5 +1,6 @@
 import type { JSONContent } from '@tiptap/core';
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
+import type { BotMention } from '../../shared/contracts';
 import type { Root as HtmlRoot } from 'hast';
 import type {
   BlockContent,
@@ -18,7 +19,16 @@ import remarkStringify from 'remark-stringify';
 import remarkInlineLinks from 'remark-inline-links';
 import { SKIP, visit } from 'unist-util-visit';
 import { rehypeLocalLinks } from './markdown';
+import { plainContent, plainDraft } from './plain-draft';
 import { safeMessageLink } from './message-links';
+
+type Mention = Pick<BotMention, 'botId' | 'name'>;
+
+declare module 'mdast' {
+  interface TextData {
+    mention?: Mention;
+  }
+}
 
 const markdown = unified()
   .use(remarkParse)
@@ -30,12 +40,17 @@ const markdown = unified()
     fences: true,
     listItemIndent: 'one',
   });
-const linkify = new LinkifyIt({ fuzzyLink: true });
+let linkify: LinkifyIt | undefined;
 const formatted = ['delete', 'emphasis', 'inlineCode', 'link', 'strong'];
 let verdicts = new Map<string, boolean>();
 let previousVerdicts = verdicts;
 const entity = /&#x([0-9a-f]+);/iy;
 const linkedTails = new Map<string, string>();
+
+function links(value: string) {
+  linkify ??= new LinkifyIt({ fuzzyLink: true });
+  return linkify.match(value) ?? [];
+}
 
 function literal(value: string): PhrasingContent[] {
   if (!value.startsWith('/') && safeMessageLink(value, window.location.origin))
@@ -55,7 +70,7 @@ function literal(value: string): PhrasingContent[] {
   };
   const result: PhrasingContent[] = [];
   let offset = 0;
-  for (const link of linkify.match(value) ?? []) {
+  for (const link of links(value)) {
     if (!safeMessageLink(link.url, window.location.origin)) continue;
     result.push(...local(value.slice(offset, link.index)));
     result.push({ type: 'link', url: link.url, children: [{ type: 'text', value: link.raw }] });
@@ -88,7 +103,14 @@ function inline(
       )
         span.push(nodes[++index]);
       if (mark.type === 'code') {
-        result.push({ type: 'inlineCode', value: span.map((item) => item.text ?? '').join('') });
+        result.push({
+          type: 'inlineCode',
+          value: span
+            .map((item) =>
+              item.type === 'botMention' ? `@${item.attrs?.name}` : (item.text ?? ''),
+            )
+            .join(''),
+        });
         continue;
       }
       const children = inline(
@@ -127,6 +149,13 @@ function inline(
       else if (mark.type === 'underline')
         result.push({ type: 'html', value: '<u>' }, ...children, { type: 'html', value: '</u>' });
       else result.push(...children);
+    } else if (node.type === 'botMention') {
+      const mention = node.attrs as Mention;
+      result.push(
+        linked
+          ? { type: 'text', value: `@${mention.name}` }
+          : { type: 'text', value: '@', data: { mention } },
+      );
     } else if (node.type === 'hardBreak') {
       if (rawText) appendRaw('\n');
       else result.push({ type: 'html', value: '<br>' });
@@ -370,12 +399,37 @@ function linkTail(tail: string) {
   );
 }
 
-function serializeComposerMarkdown(document: ProseMirrorNode, display = false) {
+function serializeComposerMarkdown(
+  document: ProseMirrorNode,
+  display: boolean,
+  pins?: BotMention[],
+) {
   const content: JSONContent[] = document.toJSON().content ?? [];
+  const [paragraph] = content;
+  if (content.length === 1 && paragraph.type === 'paragraph') {
+    const children = paragraph.content ?? [];
+    if (!children.length) return '';
+    const [node] = children;
+    if (
+      children.length === 1 &&
+      node.type === 'text' &&
+      !node.marks?.length &&
+      node.text &&
+      plainDraft(node.text)
+    )
+      return node.text;
+  }
   const tree: Root = { type: 'root', children: blocks(content, display) };
+  const mentions: Mention[] = [];
+  let marker = '';
   if (!display) [previousVerdicts, verdicts] = [verdicts, new Map()];
   const escape = (run: string) => run.replace(/./g, '\\$&');
   visit(tree, (node) => {
+    if (node.type === 'text' && node.data?.mention) {
+      marker ||= `@${crypto.randomUUID()}`;
+      node.value = marker;
+      mentions.push(node.data.mention);
+    }
     if (display || !('children' in node) || !node.children.some((child) => child.type === 'html'))
       return;
     const children = node.children as PhrasingContent[];
@@ -396,16 +450,30 @@ function serializeComposerMarkdown(document: ProseMirrorNode, display = false) {
   });
   const last = content.at(-1);
   const trailingBreak = last?.type === 'paragraph' && last.content?.at(-1)?.type === 'hardBreak';
-  const value = markdown.stringify(tree);
+  let value = markdown.stringify(tree);
+  if (marker) {
+    let index = 0;
+    let shift = 0;
+    value = value.replaceAll(marker, (_, position: number) => {
+      const { botId, name } = mentions[index];
+      const offset = position + shift;
+      const label = `@${name}`;
+      if (!display) pins?.push({ botId, name, offset });
+      else if (pins?.[index] && pins[index].offset !== offset) pins[index].displayOffset = offset;
+      index++;
+      shift += label.length - marker.length;
+      return label;
+    });
+  }
   return trailingBreak ? value : value.replace(/\n$/, '');
 }
 
-export function composerMarkdown(document: ProseMirrorNode) {
-  return serializeComposerMarkdown(document);
+export function composerMarkdown(document: ProseMirrorNode, pins?: BotMention[]) {
+  return serializeComposerMarkdown(document, false, pins);
 }
 
-export function composerDisplayMarkdown(document: ProseMirrorNode) {
-  return serializeComposerMarkdown(document, true);
+export function composerDisplayMarkdown(document: ProseMirrorNode, pins?: BotMention[]) {
+  return serializeComposerMarkdown(document, true, pins);
 }
 
 function text(value: string, marks: JSONContent['marks'] = []): JSONContent[] {
@@ -553,6 +621,8 @@ function readBlocks(nodes: RootContent[]): JSONContent[] {
 }
 
 export function parseComposerMarkdown(value: string): JSONContent {
+  const plain = plainContent(value);
+  if (plain) return plain;
   if (!value.startsWith('/') && safeMessageLink(value, window.location.origin))
     return { type: 'doc', content: readBlocks([{ type: 'paragraph', children: literal(value) }]) };
   let parsed = markdown.parse(value);
@@ -577,7 +647,7 @@ export function parseComposerMarkdown(value: string): JSONContent {
   });
   let offset = 0;
   let source = '';
-  for (const link of linkify.match(value) ?? []) {
+  for (const link of links(value)) {
     if (
       !safeMessageLink(link.raw, window.location.origin) ||
       protectedRanges.some(([start, end]) => link.index < end && link.lastIndex > start)

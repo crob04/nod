@@ -1,26 +1,216 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { lazy, Suspense, useContext, useEffect, useId, useRef, useState, type Ref } from 'react';
+import { parseClayAvatar } from '../../shared/clay-avatar';
+import { ApiError, errorMessage } from '../lib/api';
+import { botPath, ChatBots } from '../lib/bots';
+import { navigate } from '../lib/navigation';
 import { presentationSchema, type Presentation } from '../../shared/presentation';
-import { ArrowRight, ChevronDown, ExternalLink, Maximize2 } from './icons';
+import { ArrowRight, Check, ChevronDown, ExternalLink, LoaderCircle, Maximize2 } from './icons';
 import { useArtifactDrawer } from './artifact-context';
-import { ConnectApps } from './presentation-apps';
-import { Booking } from './presentation-booking';
-import { PresentationChart } from './presentation-chart';
-import { Flights, Seats } from './presentation-travel';
 import { useAnalyticsView } from '../hooks/use-analytics-view';
 import { captureAnalytics } from '../lib/analytics';
-import { Places } from './presentation-places';
-import { Button } from './ui';
+import { Button, Notice } from './ui';
+
+export {
+  presentationChoices,
+  presentationImages,
+  presentationSchema,
+  presentationText,
+  scheduleRunText,
+} from '../../shared/presentation';
+
+const BotAvatar = lazy(() => import('./bot-avatar').then((m) => ({ default: m.BotAvatar })));
+const ConnectApps = lazy(() =>
+  import('./presentation-apps').then((m) => ({ default: m.ConnectApps })),
+);
+const Booking = lazy(() => import('./presentation-booking').then((m) => ({ default: m.Booking })));
+const PresentationChart = lazy(() =>
+  Promise.all([
+    import('./presentation-chart'),
+    import.meta.env?.SSR === false && import('./presentation-chart.css'),
+  ]).then(([m]) => ({ default: m.PresentationChart })),
+);
+const Flights = lazy(() => import('./presentation-travel').then((m) => ({ default: m.Flights })));
+const Seats = lazy(() => import('./presentation-travel').then((m) => ({ default: m.Seats })));
+const Places = lazy(() => import('./presentation-places').then((m) => ({ default: m.Places })));
+const PresentationCards = lazy(() =>
+  import('./presentation-cards').then((m) => ({
+    default: function PresentationCards({
+      visual,
+      preferList,
+    }: {
+      visual: Presentation;
+      preferList?: boolean;
+    }) {
+      return (
+        <>
+          {(visual.type === 'items' ||
+            visual.type === 'schedule' ||
+            visual.type === 'facts' ||
+            visual.type === 'compare') && <m.CardHead visual={visual} />}
+          {visual.type === 'items' && (
+            <m.Items key={JSON.stringify(visual)} visual={visual} preferList={preferList} />
+          )}
+          {visual.type === 'schedule' && <m.Schedule visual={visual} />}
+          {visual.type === 'facts' && <m.FactList visual={visual} />}
+          {visual.type === 'compare' && <m.Compare visual={visual} />}
+          {visual.type === 'draft' && <m.Draft visual={visual} />}
+          {'note' in visual && <m.CardNote note={visual.note} />}
+          {visual.type === 'facts' && <m.FactAction action={visual.action} />}
+          {(visual.type === 'items' || visual.type === 'compare') && (
+            <m.CardPickSend links={m.pickLinks(visual)} />
+          )}
+        </>
+      );
+    },
+  })),
+);
 
 type Visual<T extends Presentation['type']> = Extract<Presentation, { type: T }>;
+
+function PassCard({
+  visual,
+  analyticsRef,
+  passed = false,
+  disabled = false,
+  onPass,
+}: {
+  visual: Visual<'pass'>;
+  analyticsRef: Ref<HTMLElement>;
+  passed?: boolean;
+  disabled?: boolean;
+  onPass?(): Promise<{ botId: string; alreadySent: boolean }>;
+}) {
+  const bot = useContext(ChatBots).find((item) => item.id === visual.botId);
+  const [sending, setSending] = useState(false);
+  const [localSent, setLocalSent] = useState(false);
+  const [issue, setIssue] = useState<{ text: string; waiting?: boolean } | null>(null);
+  const mounted = useRef(true);
+  const sendingRef = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  const sent = passed || localSent;
+  useEffect(() => {
+    if (sent || !onPass || !bot) setIssue(null);
+  }, [sent, onPass, bot]);
+  const tone = bot ? parseClayAvatar(bot.avatar)?.color : undefined;
+  const openBot = () => {
+    if (bot) navigate(botPath(bot.id));
+  };
+  async function send() {
+    if (!bot || !onPass || sendingRef.current || sending || sent || disabled) return;
+    sendingRef.current = true;
+    setSending(true);
+    setIssue(null);
+    try {
+      await onPass();
+      if (mounted.current) setLocalSent(true);
+    } catch (cause) {
+      if (!mounted.current) return;
+      const waiting = cause instanceof ApiError && cause.code === 'bot_waiting';
+      setIssue({ text: errorMessage(cause), waiting });
+    } finally {
+      sendingRef.current = false;
+      if (mounted.current) setSending(false);
+    }
+  }
+  return (
+    <section
+      ref={analyticsRef}
+      data-analytics-private
+      className="message-presentation presentation-pass"
+      aria-label={visual.title}
+    >
+      <blockquote className="pass-body">{visual.body}</blockquote>
+      {bot ? (
+        sent ? (
+          <div className="message-schedule">
+            <a
+              href={botPath(bot.id)}
+              className="message-schedule-button pass-button pass-sent bot-tone"
+              data-tone={tone}
+              onClick={(event) => {
+                if (
+                  event.metaKey ||
+                  event.ctrlKey ||
+                  event.shiftKey ||
+                  event.altKey ||
+                  event.button !== 0
+                )
+                  return;
+                event.preventDefault();
+                openBot();
+              }}
+            >
+              <Suspense fallback={null}>
+                <BotAvatar name={bot.name} avatar={bot.avatar} size="sm" />
+              </Suspense>
+              <Check size={14} aria-hidden="true" />
+              Sent to {bot.name}
+            </a>
+          </div>
+        ) : onPass ? (
+          <div className="message-schedule">
+            <button
+              type="button"
+              className="message-schedule-button pass-button bot-tone"
+              data-tone={tone}
+              disabled={disabled || sending}
+              onClick={() => void send()}
+            >
+              <Suspense fallback={null}>
+                <BotAvatar name={bot.name} avatar={bot.avatar} size="sm" />
+              </Suspense>
+              {sending ? (
+                <>
+                  <LoaderCircle size={14} className="spin" aria-hidden="true" />
+                  Sending…
+                </>
+              ) : (
+                `Send to ${bot.name}`
+              )}
+            </button>
+          </div>
+        ) : null
+      ) : sent || onPass ? (
+        <p className="pass-gone">{sent ? 'Sent to a removed bot.' : 'This bot was removed.'}</p>
+      ) : null}
+      {issue && (
+        <Notice kind={issue.waiting ? 'info' : 'error'}>
+          {issue.text}
+          {issue.waiting && bot && (
+            <>
+              {' '}
+              <Button type="button" variant="ghost" size="sm" onClick={openBot}>
+                Open {bot.name}
+              </Button>
+            </>
+          )}
+        </Notice>
+      )}
+    </section>
+  );
+}
 
 export function MessagePresentation({
   value,
   messageId,
   analyticsKey,
+  preferList,
+  passed,
+  passDisabled,
+  onPass,
 }: {
   value: unknown;
   messageId?: string;
   analyticsKey?: string;
+  preferList?: boolean;
+  passed?: boolean;
+  passDisabled?: boolean;
+  onPass?(): Promise<{ botId: string; alreadySent: boolean }>;
 }) {
   const parsed = presentationSchema.safeParse(value);
   const drawer = useArtifactDrawer();
@@ -38,7 +228,22 @@ export function MessagePresentation({
       </p>
     );
   const visual = parsed.data;
-  if (visual.type === 'apps') return <ConnectApps visual={visual} analyticsRef={root} />;
+  if (visual.type === 'apps')
+    return (
+      <Suspense fallback={null}>
+        <ConnectApps visual={visual} analyticsRef={root} />
+      </Suspense>
+    );
+  if (visual.type === 'pass')
+    return (
+      <PassCard
+        visual={visual}
+        analyticsRef={root}
+        passed={passed}
+        disabled={passDisabled}
+        onPass={onPass}
+      />
+    );
   const expandAction =
     messageId && visual.type !== 'image' ? (
       <Button
@@ -70,17 +275,25 @@ export function MessagePresentation({
       aria-label={visual.title}
     >
       {visual.type !== 'flights' && visual.type !== 'booking' && expandAction}
-      {visual.type === 'image' && <PresentedImage key={visual.artifactId} visual={visual} />}
-      {visual.type === 'flights' && (
-        <Flights key={JSON.stringify(visual)} visual={visual} action={expandAction} />
-      )}
-      {visual.type === 'seats' && <Seats key={JSON.stringify(visual)} visual={visual} />}
-      {visual.type === 'map' && <Places key={JSON.stringify(visual)} visual={visual} />}
-      {visual.type === 'booking' && <Booking visual={visual} action={expandAction} />}
-      {visual.type === 'diagram' && <Diagram key={JSON.stringify(visual)} visual={visual} />}
-      {visual.type === 'chart' && (
-        <PresentationChart key={JSON.stringify(visual)} visual={visual} />
-      )}
+      <Suspense fallback={null}>
+        {visual.type === 'image' && <PresentedImage key={visual.artifactId} visual={visual} />}
+        {visual.type === 'flights' && (
+          <Flights key={JSON.stringify(visual)} visual={visual} action={expandAction} />
+        )}
+        {visual.type === 'seats' && <Seats key={JSON.stringify(visual)} visual={visual} />}
+        {visual.type === 'map' && <Places key={JSON.stringify(visual)} visual={visual} />}
+        {visual.type === 'booking' && <Booking visual={visual} action={expandAction} />}
+        {visual.type === 'diagram' && <Diagram key={JSON.stringify(visual)} visual={visual} />}
+        {visual.type === 'chart' && (
+          <PresentationChart key={JSON.stringify(visual)} visual={visual} />
+        )}
+        {(visual.type === 'items' ||
+          visual.type === 'schedule' ||
+          visual.type === 'facts' ||
+          visual.type === 'compare' ||
+          visual.type === 'draft' ||
+          'note' in visual) && <PresentationCards visual={visual} preferList={preferList} />}
+      </Suspense>
       {visual.type !== 'flights' && (visual.asOf || visual.sources.length > 0) && (
         <details className="presentation-sources">
           <summary>

@@ -205,6 +205,7 @@ test(
           assert.ok(started);
           assert.ok(completed);
           assert.equal(started.properties.task_taxonomy_version, 1);
+          assert.equal(started.properties.chat, 'nod');
           assert.equal(completed.properties.task_taxonomy_version, 1);
           assert.equal(completed.properties.run_id, started.properties.run_id);
           assert.match(String(started.properties.thread_id), /^[0-9a-f]{32}$/);
@@ -213,6 +214,12 @@ test(
           assert.equal(completed.properties.thread_id, started.properties.thread_id);
           assert.equal(completed.properties.turn_id, started.properties.turn_id);
           assert.equal(completed.properties.model, 'claude-opus-5-5');
+          const trace = events.slice(before).find((event) => event.event === '$ai_trace')!;
+          assert.equal(trace.properties.$ai_trace_id, started.properties.run_id);
+          assert.equal(
+            trace.properties.$ai_latency,
+            Number(completed.properties.duration_ms) / 1000,
+          );
           assert.ok(!events.slice(before).some((event) => event.event === 'task_classified'));
           currentClassification.released.resolve();
           await waitFor(
@@ -238,6 +245,15 @@ test(
             assert.equal(event.properties.owner_requested, true);
           }
           assert.equal(costs[0]!.properties.model, 'claude-haiku-5-5');
+          const generation = events
+            .slice(before)
+            .find(
+              (event) =>
+                event.event === '$ai_generation' &&
+                event.properties.purpose === 'task_classification',
+            )!;
+          assert.equal(generation.properties.$ai_trace_id, started.properties.run_id);
+          assert.equal(generation.properties.$ai_total_cost_usd, costs[0]!.properties.cost_usd);
           assert.equal(costs[0]!.properties.cost_usd, 0.0001);
           const rows = (await usage(currentClassification.usageId)).rows;
           assert.equal(rows.length, 1);
@@ -268,8 +284,7 @@ test(
               .some(
                 (event) =>
                   event.event === 'task_classified' ||
-                  (event.event === 'model_used' &&
-                    event.properties.purpose === 'task_classification'),
+                  event.properties.purpose === 'task_classification',
               ),
           );
           assert.equal((await usage(currentClassification.usageId)).rows[0].turn_id, id);
@@ -324,6 +339,141 @@ test(
           );
         },
       );
+      await t.test(
+        'turns in another Nod and Nod changes are counted without names or text',
+        async () => {
+          await sharing(true);
+          currentClassification = classification();
+          currentClassification.released.resolve();
+          const before = events.length;
+          const own = (name: string) =>
+            events
+              .slice(before)
+              .filter((event) => event.event === name)
+              .map(
+                ({
+                  properties: {
+                    analytics_schema: _schema,
+                    capture_source: _source,
+                    environment: _environment,
+                    ...rest
+                  },
+                }) => rest,
+              );
+          const created = await application.app.inject({
+            method: 'POST',
+            url: '/api/bots',
+            headers,
+            payload: {
+              name: 'Synthetic Pip',
+              model: { connectionId: randomUUID(), modelId: 'claude-opus-5-5', effort: 'medium' },
+              source: 'intro',
+            },
+          });
+          assert.equal(created.statusCode, 200, created.body);
+          const botId = created.json().id as string;
+          const response = await application.app.inject({
+            method: 'POST',
+            url: '/api/messages',
+            headers,
+            payload: { text: 'Check the synthetic invoice.', clientMessageId: randomUUID(), botId },
+          });
+          assert.equal(response.statusCode, 200, response.body);
+          await settle(response.json().turnId as string);
+          const fresh = events.slice(before);
+          assert.deepEqual(own('bot_created'), [
+            { source: 'intro', job: false, instructions: 'none' },
+          ]);
+          const started = fresh.find((event) => event.event === 'turn_started')!;
+          assert.equal(started.properties.chat, 'bot');
+          assert.equal(
+            fresh.find((event) => event.event === 'turn_completed')!.properties.chat,
+            'bot',
+          );
+          assert.equal(JSON.stringify(fresh).includes('Synthetic Pip'), false);
+          assert.equal(JSON.stringify(fresh).includes('synthetic invoice'), false);
+          const removed = await application.app.inject({
+            method: 'DELETE',
+            url: `/api/bots/${botId}`,
+            headers,
+          });
+          assert.equal(removed.statusCode, 200, removed.body);
+          assert.deepEqual(own('bot_deleted'), [
+            { actor: 'user', age: 'under_hour', turns: 'one_to_two' },
+          ]);
+        },
+      );
+      await t.test(
+        'a chat keeps one random AI session ID and a proactive turn sends none',
+        async () => {
+          const { enqueueTurn } = await import('../src/server/thread.ts');
+          currentClassification = classification();
+          currentClassification.released.resolve();
+          const traced = async (start: () => Promise<string>) => {
+            const before = events.length;
+            const id = await start();
+            await settle(id);
+            await waitFor(
+              async () => events.slice(before).some((event) => event.event === '$ai_trace'),
+              'AI trace',
+            );
+            const trace = events.slice(before).find((event) => event.event === '$ai_trace')!;
+            const generation = events
+              .slice(before)
+              .find(
+                (event) =>
+                  event.event === '$ai_generation' &&
+                  event.properties.purpose === 'agent' &&
+                  event.properties.$ai_trace_id === trace.properties.$ai_trace_id,
+              )!;
+            assert.ok(generation);
+            return { id, trace, generation };
+          };
+          const first = await traced(() => send('Summarize a synthetic note.'));
+          const session = first.trace.properties.$ai_session_id;
+          assert.match(
+            String(session),
+            /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+          );
+          assert.equal(first.generation.properties.$ai_session_id, session);
+          const saved = await pool.query('SELECT session_id FROM turns WHERE id=$1', [first.id]);
+          assert.notEqual(session, saved.rows[0].session_id);
+          const second = await traced(() => send('Summarize another synthetic note.'));
+          assert.notEqual(
+            second.trace.properties.$ai_trace_id,
+            first.trace.properties.$ai_trace_id,
+          );
+          assert.equal(second.trace.properties.$ai_session_id, session);
+          assert.equal(second.generation.properties.$ai_session_id, session);
+          const proactive = await traced(() =>
+            enqueueTurn('Check a synthetic source.', {
+              source: 'event',
+              background: true,
+              proactive: true,
+            }),
+          );
+          assert.equal(Object.hasOwn(proactive.trace.properties, '$ai_session_id'), false);
+          assert.equal(Object.hasOwn(proactive.generation.properties, '$ai_session_id'), false);
+        },
+      );
+      await t.test('orderly shutdown sends runtime_stopped only while sharing is on', async () => {
+        const shared = events.length;
+        await application.app.close();
+        assert.equal(
+          events.slice(shared).filter((event) => event.event === 'runtime_stopped').length,
+          1,
+        );
+        application = await start();
+        await sharing(false);
+        const unshared = events.length;
+        await application.app.close();
+        assert.equal(
+          events.slice(unshared).some((event) => event.event === 'runtime_stopped'),
+          false,
+        );
+        application = await start();
+        await sharing(true);
+      });
       await t.test(
         'startup saves a redacted failure when the trace key is unavailable',
         async () => {

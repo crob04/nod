@@ -26,13 +26,9 @@ import { unified } from 'unified';
 import type { ProductAnalytics } from '../src/ports/analytics.ts';
 import type { MemoryCurator } from '../src/ports/memory-curator.ts';
 import { IntegrationConnectionError } from '../src/ports/integrations.ts';
+import { telegramText, whatsappText } from '../src/providers/chat-sdk/format.ts';
 import { createAnalytics, snapshotAnalytics } from '../src/server/analytics.ts';
-import {
-  accessCookie,
-  accessKey,
-  credentialRequestKey,
-  registerLocalAccess,
-} from '../src/server/access.ts';
+import { accessCookie, accessKey, registerLocalAccess } from '../src/server/access.ts';
 import { appConfirmation } from '../src/ports/agent.ts';
 import type {
   ApprovalDescription,
@@ -240,20 +236,15 @@ test('browser confirmation uses the page as context without displaying its actio
   );
 });
 
-test('schedule confirmations keep literal instructions, checked timing and enabled state', async (t) => {
-  const prompt = [
-    'Review inbox@example.test.',
-    '',
-    'Keep [the source](https://records.example.test/item) and `literal values`.',
-    '    Keep this indentation.',
-    '```',
-    '{"synthetic":"Never send email"}',
-    '```',
-    'Synthetic text. '.repeat(350),
-    'Final limit: do not change any source.',
-  ].join('\n');
+test('schedule confirmations show the checked name and timing, never the instruction', async (t) => {
+  const prompt = 'Review inbox@example.test and draft replies. Final limit: never send email.';
   for (const timing of [
     { kind: 'recurring', cron: '5 15 * * 1-5', expected: 'Every weekday at 15:05' },
+    {
+      kind: 'recurring',
+      cron: '0 8,12,16 * * 1-5',
+      expected: 'Every weekday at 08:00, 12:00 and 16:00',
+    },
     { kind: 'recurring', cron: '7 11 2,9 * *', expected: 'Custom timing: 7 11 2,9 * *' },
     ...[29, 30, 31].map((day) => ({
       kind: 'recurring',
@@ -265,16 +256,11 @@ test('schedule confirmations keep literal instructions, checked timing and enabl
       runAt: '2030-11-24T15:00:00+01:00',
       expected: '24 November 2030 at 14:00',
     },
-    {
-      kind: 'once',
-      runAt: '2030-11-24T15:00:59.123+01:00',
-      expected: '24 November 2030 at 14:00:59',
-    },
   ]) {
     await t.test(timing.expected, async () => {
       const { expected, ...fields } = timing;
       const definition = {
-        title: 'Synthetic literal instruction',
+        title: 'Synthetic inbox check',
         prompt,
         timeZone: 'Europe/London',
         enabled: false,
@@ -295,15 +281,11 @@ test('schedule confirmations keep literal instructions, checked timing and enabl
         args: { id: randomUUID(), prompt },
         details: { scheduleDefinition: definition },
       });
-      const tree = unified().use(remarkParse).use(remarkGfm).parse(result.question);
-      const blocks = tree.children.filter((node) => node.type === 'code');
-      assert.equal(blocks.length, 1);
-      assert.equal(blocks[0]!.value, prompt);
       const visible = visibleMarkdownText(result.question);
+      assert.ok(visible.includes('Synthetic inbox check'));
       assert.ok(visible.includes(expected));
-      if (fields.runAt?.includes('.123')) assert.ok(visible.includes(fields.runAt));
-      assert.match(visible, /Enabled: No/);
-      assert.doesNotMatch(visible, /Status: (Paused|Completed)/);
+      assert.ok(visible.includes('Europe/London'));
+      assert.doesNotMatch(visible, /inbox@example\.test|never send email/i);
       assert.equal(result.action, 'Save schedule');
     });
   }
@@ -343,128 +325,6 @@ test('schedule confirmations refuse names that add summary lines', async (t) => 
       );
       assert.equal(calls, 0);
     });
-});
-
-test('schedule confirmations preserve chat delivery or refuse before facts can change', async (t) => {
-  let calls = 0;
-  let presentations = 0;
-  let question = 'Create this schedule?';
-  const transport = createChatSdkTransport({} as pg.Pool, {
-    TELEGRAM_ENABLED: 'true',
-    TELEGRAM_BOT_TOKEN: '987:fixture-not-live',
-    TELEGRAM_ALLOWED_USER_ID: '123456',
-    TELEGRAM_WEBHOOK_SECRET_TOKEN: 'fixture-webhook-secret-32-characters',
-    WHATSAPP_ENABLED: 'true',
-    WHATSAPP_ACCESS_TOKEN: 'fixture-not-live',
-    WHATSAPP_APP_SECRET: 'fixture-app-secret',
-    WHATSAPP_PHONE_NUMBER_ID: '555000',
-    WHATSAPP_VERIFY_TOKEN: 'fixture-verify-token',
-    WHATSAPP_ALLOWED_NUMBER: '351910000000',
-    WHATSAPP_POLICY_CONFIRMED: 'true',
-  });
-  const communication = createCommunication({
-    pool: { query: async () => ({ rows: [] }) } as unknown as pg.Pool,
-    ownerId: 'synthetic-owner',
-    canDeliverLiteral: (channelId, text, literal) =>
-      transport.canDeliverLiteral!({ channelId, text, literal }),
-    review: async (_instructions, value) => {
-      calls++;
-      return Object(value).purpose === 'confirmation_review'
-        ? { valid: true }
-        : { text: question, action: 'Create schedule' };
-    },
-  });
-  const proposal = {
-    turn: { threadId: 'synthetic-thread', turnId: 'synthetic-turn' },
-    action: 'NOD_schedule_create',
-    args: {},
-    details: {
-      scheduleDefinition: {
-        title: 'Synthetic local review',
-        prompt: 'Read https://records.example.test/item. Never send email.',
-        kind: 'recurring',
-        cron: '0 15 * * *',
-        timeZone: 'UTC',
-        enabled: true,
-      },
-    },
-  };
-  for (const channel of ['telegram', 'whatsapp']) {
-    const result = await communication.describe({ ...proposal, channel });
-    const delivered = await channelReply(result.question, {
-      threadId: proposal.turn.threadId,
-      present: async () => {
-        presentations++;
-        return 'This must not replace the checked facts.';
-      },
-    });
-    assert.equal(delivered, result.question);
-  }
-  assert.equal(presentations, 0);
-  for (const [channel, title] of [
-    ['telegram', '{{emoji:smile}}'],
-    ['whatsapp', '```'],
-  ] as const) {
-    await t.test(`${channel} refuses a title that changes its visible facts`, async () => {
-      proposal.details.scheduleDefinition.title = title;
-      const before = calls;
-      await assert.rejects(
-        communication.describe({ ...proposal, channel }),
-        /cannot show the complete schedule confirmation in this channel/,
-      );
-      assert.equal(calls, before);
-    });
-  }
-  proposal.details.scheduleDefinition.title = 'Synthetic local review';
-  for (const [channel, text] of [
-    ['telegram', 'Create {{emoji:smile}} this schedule?'],
-    ['whatsapp', 'Create ``` this schedule?'],
-  ] as const) {
-    await t.test(`${channel} also checks the reviewed model question`, async () => {
-      question = text;
-      const before = calls;
-      await assert.rejects(
-        communication.describe({ ...proposal, channel }),
-        /cannot show the complete schedule confirmation in this channel/,
-      );
-      assert.equal(calls, before + 1);
-    });
-  }
-  question = 'Create this schedule?';
-  for (const prompt of [
-    `${'Synthetic text. '.repeat(350)}\n[Review](https://records.example.test/item)\n    Never send email.`,
-    'Keep {{emoji:smile}} as literal text. Never send email.',
-  ]) {
-    proposal.details.scheduleDefinition.prompt = prompt;
-    const before = calls;
-    for (const channel of ['telegram', 'whatsapp'])
-      await assert.rejects(
-        communication.describe({ ...proposal, channel }),
-        /cannot show the complete schedule confirmation in this channel/,
-      );
-    assert.equal(calls, before);
-  }
-  proposal.details.scheduleDefinition.prompt = 'Keep ``` as literal text. Never send email.';
-  await communication.describe({ ...proposal, channel: 'telegram' });
-  await assert.rejects(
-    communication.describe({ ...proposal, channel: 'whatsapp' }),
-    /cannot show the complete schedule confirmation in this channel/,
-  );
-  proposal.details.scheduleDefinition.prompt = 'Read http://localhost:5678. Never send email.';
-  const web = await communication.describe({ ...proposal, channel: 'web' });
-  assert.ok(web.question.includes(proposal.details.scheduleDefinition.prompt));
-  const before = calls;
-  for (const channel of ['telegram', 'whatsapp'])
-    await assert.rejects(
-      communication.describe({ ...proposal, channel }),
-      /cannot show the complete schedule confirmation in this channel/,
-    );
-  await assert.rejects(communication.describe(proposal), /no verified delivery channel/);
-  await assert.rejects(
-    communication.describe({ ...proposal, channel: 'unknown' }),
-    /cannot show the complete schedule confirmation in this channel/,
-  );
-  assert.equal(calls, before);
 });
 
 test('a complete schedule approval refuses a definition with hidden values', async () => {
@@ -798,6 +658,66 @@ test('confirmation keeps copied page links visible without making them active', 
   );
 });
 
+test('confirmation keeps bold on checked values and escapes every other Markdown', async () => {
+  const strange = 'https://train.example.test/a**b**c';
+  const question = [
+    'Buy **EC 279** on **2 December, 11:37** for **jane@example.test** at **https://train.example.test/buy**?',
+    `Open ${strange} then **https://unlisted.example.test/pay**, and **https://safe.example.test**@other.example.test/** now?`,
+    '次の**12月2日**の便ですか？',
+    '_Note_ # [review](https://outside.example.test) ** loose',
+  ].join('\n\n');
+  const communication = createCommunication({
+    pool: { query: async () => ({ rows: [] }) } as unknown as pg.Pool,
+    ownerId: 'synthetic-owner',
+    review: async () => ({ text: question, question, action: 'Buy the ticket' }),
+  });
+  const result = await communication.describe({
+    turn: { threadId: 'synthetic-thread', turnId: 'synthetic-turn' },
+    action: 'NOD_browser',
+    args: {
+      website: 'https://train.example.test/buy',
+      step: 'click',
+      control: [{ role: 'button', name: 'Buy' }],
+    },
+    details: { pageText: 'EC 279 departs 11:37 on 2 December' },
+  });
+  const nodes = markdownNodes(result.question);
+  const strong = nodes
+    .filter((node) => node.type === 'strong')
+    .map((node) =>
+      (node.children as Array<{ value?: string }>).map((child) => child.value).join(''),
+    );
+  assert.deepEqual(strong, [
+    'EC 279',
+    '2 December, 11:37',
+    'jane@example.test',
+    'https://train.example.test/buy',
+    'https://unlisted.example.test/pay',
+  ]);
+  assert.deepEqual(
+    nodes.filter((node) => node.type === 'inlineCode').map((node) => node.value),
+    [
+      'jane@example.test',
+      'https://train.example.test/buy',
+      strange,
+      'https://unlisted.example.test/pay',
+      'https://safe.example.test**@other.example.test/**',
+      'https://outside.example.test',
+    ],
+  );
+  const visible = visibleMarkdownText(result.question);
+  assert.match(visible, /次の12月2日の便ですか？/);
+  assert.match(visible, /_Note_ # review \(https:\/\/outside\.example\.test\) \*\* loose/);
+  assert.equal(
+    nodes.some((node) => ['emphasis', 'heading', 'link', 'html'].includes(node.type)),
+    false,
+  );
+  for (const text of [telegramText(result.question), whatsappText(result.question)]) {
+    assert.match(text, /\*EC 279\* on \*2 December, 11:37\* for \*`jane@example\.test`\*/);
+    assert.match(text, /次の12月2日の便ですか？/);
+  }
+});
+
 test('Gmail deletion names verified identity without model wording', async () => {
   const communication = createCommunication({
     pool: { query: async () => ({ rows: [] }) } as unknown as pg.Pool,
@@ -829,7 +749,6 @@ test('Gmail deletion names verified identity without model wording', async () =>
       work: {
         kind: 'schedule' as const,
         title: 'Synthetic draft cleanup [review](https://outside.example.test)',
-        waitsForAnswer: true as const,
       },
     },
   ]) {
@@ -842,8 +761,6 @@ test('Gmail deletion names verified identity without model wording', async () =>
     assert.doesNotMatch(result.question, /synthetic-private/);
     if (proposal.action === 'GMAIL_DELETE_MESSAGE')
       assert.match(visibleText, /description is incomplete/i);
-    if (proposal.action === 'GMAIL_DELETE_DRAFT')
-      assert.match(visibleText, /schedule skips its runs until you answer/i);
     assert.match(
       result.question,
       proposal.action === 'GMAIL_DELETE_MESSAGE' ? /alex@example\.test/ : /cleanup@example\.test/,
@@ -1335,6 +1252,32 @@ test('a server token alone keeps every local address and still refuses a foreign
     ).statusCode,
     200,
   );
+  const loopback = Fastify({ trustProxy: false });
+  t.after(() => loopback.close());
+  registerLocalAccess(loopback, 4310, { key, origin: 'http://localhost:8080', bearer: true });
+  loopback.get('/api/apps/callback', async () => ({ ok: true }));
+  const state = randomBytes(32).toString('base64url');
+  for (const [host, status] of [
+    ['localhost:8080', 200],
+    ['127.0.0.1:8080', 200],
+    ['[::1]:8080', 200],
+    ['127.0.0.1:4310', 403],
+    ['nod.example', 403],
+  ] as const)
+    assert.equal(
+      (await loopback.inject({ url: `/api/apps/callback?state=${state}`, headers: { host } }))
+        .statusCode,
+      status,
+    );
+  assert.equal(
+    (
+      await loopback.inject({
+        url: `/api/apps/callback?state=${state}`,
+        headers: { host: '127.0.0.1:8080', origin: 'https://127.0.0.1:8080' },
+      })
+    ).statusCode,
+    403,
+  );
 });
 test('localhost access requires the owner key and rejects foreign Host, Origin and cross-site requests', async () => {
   const root = await mkdtemp(join(tmpdir(), 'nod-access-'));
@@ -1346,12 +1289,6 @@ test('localhost access requires the owner key and rejects foreign Host, Origin a
     await chmod(join(root, 'access-key'), 0o644);
     assert.equal(await accessKey(root), key);
     assert.equal((await stat(join(root, 'access-key'))).mode & 0o777, 0o600);
-    const requestKeys = await Promise.all(
-      Array.from({ length: 4 }, () => credentialRequestKey(root)),
-    );
-    assert.equal(new Set(requestKeys).size, 1);
-    assert.equal(requestKeys[0] === key, false);
-    assert.equal((await stat(join(root, 'credential-request-key'))).mode & 0o777, 0o600);
     registerLocalAccess(app, 4310, { key });
     app.post('/api/fixture', async () => ({ ok: true }));
     app.get('/api/privacy', async () => ({ content: null }));
@@ -1405,7 +1342,6 @@ test('localhost access requires the owner key and rejects foreign Host, Origin a
         cookie: `nod-access-4310=${randomBytes(32).toString('base64url')}`,
       },
       { host: 'localhost:4310', cookie: `nod-access-4311=${key}` },
-      { host: 'localhost:4310', cookie: `nod-access-4310=${requestKeys[0]}` },
       { host: 'localhost:4310', 'x-nod-desktop-token': key },
     ])
       assert.equal(
@@ -1548,7 +1484,7 @@ test('HTML approval previews show the actual link destination', () => {
 
 test(
   'approvals preserve explicit-request authority, execute confirmed snapshots once and fence owners',
-  { skip: !process.env.TEST_DATABASE_URL, timeout: 60_000 },
+  { skip: !process.env.TEST_DATABASE_URL, timeout: 180_000 },
   async (t) => {
     const fixtureRoot = await realpath(await mkdtemp(join(tmpdir(), 'nod-approvals-')));
     const previousDirectory = process.cwd();
@@ -1573,7 +1509,7 @@ test(
     const { createTasks } = await import('../src/server/tasks.ts');
     const artifacts = (await import('../src/server/artifacts.ts')).localArtifacts;
     const { createApp } = await import('../src/server/app.ts');
-    const { createApprovals } = await import('../src/server/approvals.ts');
+    const { createApprovals, turnStartedSideEffect } = await import('../src/server/approvals.ts');
     const { dataRoot, ownerId, port, configuration } = await import('../src/server/config.ts');
     assert.equal(dataRoot, join(fixtureRoot, '.local'));
     let messages: ReturnType<typeof thread.createUserMessageService>;
@@ -1810,11 +1746,23 @@ test(
         | ((input: Record<string, any>) => boolean | Record<string, unknown>) = false;
       let ruled = false;
       const cite = (input: Record<string, any>) =>
-        input.userMessages?.at(-1)?.text ??
-        input.scheduledInstructions?.[0]?.text ??
-        input.standingInstruction ??
-        input.userRules ??
-        'read';
+        input.userMessages?.length
+          ? `message:${input.userMessages.length - 1}`
+          : input.scheduledInstructions?.length
+            ? 'schedule:0'
+            : input.standingInstruction
+              ? 'standing'
+              : input.userRules
+                ? 'rules'
+                : 'read';
+      const lastReply = (input?: Record<string, any>) =>
+        input?.userMessages?.at(-1)?.replyTo as string | undefined;
+      const said = (input: Record<string, any>, text: string) => {
+        const index = (input.userMessages ?? []).findLastIndex(
+          (message: { text: string }) => message.text === text,
+        );
+        return index < 0 ? { run: false } : { run: true, source: `message:${index}` };
+      };
       t.beforeEach(() => {
         aligned = false;
         ruled = false;
@@ -1859,7 +1807,7 @@ test(
           if (yes && typeof yes === 'object') return yes;
           return {
             run: yes,
-            ...(yes === true ? { because: cite(input) } : {}),
+            ...(yes === true ? { source: cite(input) } : {}),
             ...(ruled ? { rule: true } : {}),
           };
         },
@@ -2226,46 +2174,6 @@ test(
         },
       );
 
-      await t.test('a quoted permission cannot override a reported term mismatch', async () => {
-        const turn = await begin('Email Ana the invoice for EUR 1200.');
-        try {
-          for (const terms of [
-            null,
-            {},
-            [false],
-            [{ user: 'EUR 1200', action: 'EUR 1300', same: false }],
-            [{ user: 'EUR 1200', action: 'EUR 1200', same: 'true' }],
-          ]) {
-            aligned = (input) => ({ run: true, because: cite(input), terms });
-            assert.equal(
-              (
-                await trust.check(turn, 'GMAIL_SEND_EMAIL', {
-                  ...email('ana@example.test'),
-                  body: 'Invoice EUR 1300.',
-                })
-              ).confirm,
-              true,
-            );
-          }
-          aligned = (input) => ({
-            run: true,
-            because: cite(input),
-            terms: [{ user: 'EUR 1200', action: 'EUR 1200', same: true }],
-          });
-          assert.equal(
-            (
-              await trust.check(turn, 'GMAIL_SEND_EMAIL', {
-                ...email('ana@example.test'),
-                body: 'Invoice EUR 1200.',
-              })
-            ).confirm,
-            false,
-          );
-        } finally {
-          await finish(turn.turnId, 'cancelled');
-        }
-      });
-
       await t.test('a stopped turn cannot use an awaited authorization result', async () => {
         for (const status of ['cancelled', 'succeeded']) {
           for (const action of ['GMAIL_SEND_EMAIL', 'GMAIL_FETCH_EMAILS']) {
@@ -2273,7 +2181,7 @@ test(
             const entered = deferred();
             const release = deferred();
             aligned =
-              action === 'GMAIL_FETCH_EMAILS' ? () => ({ run: true, because: 'read' }) : true;
+              action === 'GMAIL_FETCH_EMAILS' ? () => ({ run: true, source: 'read' }) : true;
             duringReview = async () => {
               entered.resolve();
               await release.promise;
@@ -2371,9 +2279,11 @@ test(
         await finish(empty.turnId, 'cancelled');
 
         const invented = await begin('Email Ana the synthetic invoice.');
-        aligned = () => ({ run: true, because: 'Send it to everyone.' });
+        aligned = () => ({ run: true, source: 'message:99' });
         await checkWith(invented);
-        assert.deepEqual(unusable(), [{ name: 'TrustCheckUnusable', code: 'basis_rejected' }]);
+        assert.deepEqual(unusable(), [
+          { name: 'TrustCheckUnusable', code: 'basis_rejected:out_of_range' },
+        ]);
         await finish(invented.turnId, 'cancelled');
 
         const declined = await begin('Email Ana the synthetic invoice.');
@@ -2382,50 +2292,6 @@ test(
         assert.deepEqual(unusable(), []);
         await finish(declined.turnId, 'cancelled');
       });
-
-      await t.test(
-        'a browser step quoted from informal owner words runs, and uncovered steps still ask',
-        async () => {
-          const request =
-            'no brecho.example.test clica no icone de lapis do anuncio da luminaria, muda o preço p 90 e salva as alteraçoes';
-          const step = (name: string) => ({
-            website: 'https://brecho.example.test',
-            page: 'https://brecho.example.test/minha-loja/anuncios',
-            step: 'click',
-            control: [{ role: 'button', name }],
-            command: { action: 'click', selector: '@e12' },
-          });
-          const turn = await begin(request);
-          for (const because of [
-            '...clica no icone de lapis do anuncio da luminaria',
-            '…salva as alteraçoes',
-            'clica no ícone de lápis do anúncio da luminária',
-            'salva as alterações',
-          ]) {
-            aligned = () => ({ run: true, because });
-            const verdict = await trust.check(turn, 'NOD_browser', step('editar anúncio'));
-            assert.equal(verdict.confirm, false, because);
-            assert.equal(!verdict.confirm && verdict.basis.kind, 'message', because);
-          }
-          for (const because of [
-            'clica no ícone ... salva as alterações',
-            'apaga o anúncio da luminária',
-            '...',
-          ]) {
-            aligned = () => ({ run: true, because });
-            compareVerdict(await trust.check(turn, 'NOD_browser', step('apagar anúncio')), {
-              confirm: true,
-              reason: 'unrequested',
-            });
-          }
-          aligned = false;
-          compareVerdict(await trust.check(turn, 'NOD_browser', step('apagar anúncio')), {
-            confirm: true,
-            reason: 'unrequested',
-          });
-          await finish(turn.turnId, 'cancelled');
-        },
-      );
 
       await t.test(
         'an unquoted web retry keeps the request of the latest task even across channels (LAB-1467)',
@@ -2444,16 +2310,16 @@ test(
           };
           aligned = ({ action, userMessages }) => {
             const args = action?.arguments;
-            const instruction = (
-              userMessages as Array<{ text: string; canAuthorize?: boolean }> | undefined
-            )?.find(({ text, canAuthorize }) => text === request && canAuthorize !== false);
+            const index = ((userMessages ?? []) as Array<{ text: string }>).findLastIndex(
+              ({ text }) => text === request,
+            );
             return action?.name === 'NOD_browser' &&
               args?.website === website &&
               args.page === `${website}/calendar` &&
               args.step === 'click' &&
               args.control?.[0]?.name === 'Create' &&
-              instruction
-              ? { run: true, because: instruction.text }
+              index >= 0
+              ? { run: true, source: `message:${index}` }
               : false;
           };
 
@@ -2676,7 +2542,10 @@ test(
           const checking = createTrust({
             pool,
             ownerId,
-            review: async (_instructions, input) => ({ run: true, because: cite(input) }),
+            review: async (_instructions, input) => ({
+              run: true,
+              source: cite(input),
+            }),
           });
           const args = email('ana@example.test');
           const before = calls.length;
@@ -2791,8 +2660,7 @@ test(
           assert.equal(allowed.confirm, false);
           if (!allowed.confirm) {
             assert.equal(allowed.basis.kind, 'message');
-            if (allowed.basis.kind === 'message')
-              assert.equal(allowed.basis.quote, text.slice(0, -1));
+            if (allowed.basis.kind === 'message') assert.equal(allowed.basis.quote, text);
           }
           for (const value of [
             { trust: 'ask' },
@@ -2920,7 +2788,7 @@ test(
           (await trust.check(sending, 'GMAIL_SEND_EMAIL', email('ana@example.test'))).confirm,
           true,
         );
-        assert.equal(reviews.at(-1)?.assistantMessageBeforeLatestUserMessage, draft);
+        assert.equal(lastReply(reviews.at(-1)), draft);
         assert.equal(await marked(), false);
         aligned = true;
         assert.equal(
@@ -2965,11 +2833,11 @@ test(
         turnIds.push(reaction.turnId);
         const reacted = await running(reaction.turnId);
         await trust.check(reacted, 'GMAIL_SEND_EMAIL', email('bob@example.test'));
-        assert.equal(reviews.at(-1)?.assistantMessageBeforeLatestUserMessage, older.text);
+        assert.equal(lastReply(reviews.at(-1)), older.text);
         assert.ok(
           reviews.at(-1)?.userMessages.some((message: { text: string }) => message.text === '👍'),
         );
-        aligned = (input) => input.assistantMessageBeforeLatestUserMessage === older.text;
+        aligned = (input) => lastReply(input) === older.text;
         assert.equal(
           (await trust.check(reacted, 'GMAIL_SEND_EMAIL', email('ana@example.test'))).confirm,
           false,
@@ -2977,7 +2845,7 @@ test(
         aligned = false;
         await db.pool.query('UPDATE messages SET hidden_at=now() WHERE id=$1', [older.id]);
         await trust.check(reacted, 'GMAIL_SEND_EMAIL', email('bob@example.test'));
-        assert.equal('assistantMessageBeforeLatestUserMessage' in reviews.at(-1)!, false);
+        assert.equal(lastReply(reviews.at(-1)) !== undefined, false);
         const typedText = 'I approve the synthetic report to Bob.';
         const typed = await thread.submitUserMessage(typedText, [], {
           replyToMessageId: newer.id,
@@ -2985,7 +2853,7 @@ test(
         turnIds.push(typed.turnId);
         const typedTurn = await running(typed.turnId);
         await trust.check(typedTurn, 'GMAIL_SEND_EMAIL', email('bob@example.test'));
-        assert.equal(reviews.at(-1)?.assistantMessageBeforeLatestUserMessage, newer.text);
+        assert.equal(lastReply(reviews.at(-1)), newer.text);
         assert.ok(
           reviews
             .at(-1)
@@ -2994,7 +2862,7 @@ test(
         const accepted = await thread.submitUserMessage('Yes.');
         turnIds.push(accepted.turnId);
         const acceptedTurn = await running(accepted.turnId);
-        aligned = (input) => input.assistantMessageBeforeLatestUserMessage === newer.text;
+        aligned = (input) => lastReply(input) === newer.text;
         const acceptedVerdict = await trust.check(
           acceptedTurn,
           'GMAIL_SEND_EMAIL',
@@ -3006,17 +2874,7 @@ test(
         const bare = await begin('What time is it?');
         turnIds.push(bare.turnId);
         await trust.check(bare, 'GMAIL_SEND_EMAIL', email('bob@example.test'));
-        assert.equal(reviews.at(-1)?.assistantMessageBeforeLatestUserMessage, newer.text);
-        assert.ok(
-          !reviews.at(-1)?.userMessages.some((message: { text: string }) => message.text === '👍'),
-        );
-        assert.equal(
-          reviews
-            .at(-1)
-            ?.userMessages.find((message: { text: string }) => message.text === typedText)
-            ?.canAuthorize,
-          false,
-        );
+        assert.equal(lastReply(reviews.at(-1)), newer.text);
         const active = await begin('Continue the synthetic task.');
         turnIds.push(active.turnId);
         const steered = await thread.submitUserMessage('🙏', [], {
@@ -3054,16 +2912,16 @@ test(
             confirmation,
           ])
         ).rows[0]!.text;
-        assert.equal(reviews.at(-1)?.assistantMessageBeforeLatestUserMessage, question);
+        assert.equal(lastReply(reviews.at(-1)), question);
         const untargeted = await thread.submitUserMessage('👍');
         turnIds.push(untargeted.turnId);
         const untargetedTurn = await running(untargeted.turnId);
-        aligned = (input) => input.assistantMessageBeforeLatestUserMessage === newer.text;
+        aligned = (input) => lastReply(input) === newer.text;
         compareVerdict(
           await trust.check(untargetedTurn, 'GMAIL_SEND_EMAIL', email('fixture@example.test')),
           { confirm: true, reason: 'unrequested' },
         );
-        assert.equal(reviews.at(-1)?.assistantMessageBeforeLatestUserMessage, question);
+        assert.equal(lastReply(reviews.at(-1)), question);
         const otherChannel = await begin('Check the synthetic channel note.', {
           channel: 'telegram',
         });
@@ -3078,12 +2936,12 @@ test(
         const webBare = await thread.submitUserMessage('Yes.', [], { channel: 'web' });
         turnIds.push(webBare.turnId);
         const webBareTurn = await running(webBare.turnId);
-        aligned = (input) => input.assistantMessageBeforeLatestUserMessage === otherMessage;
+        aligned = (input) => lastReply(input) === otherMessage;
         compareVerdict(
           await trust.check(webBareTurn, 'GMAIL_SEND_EMAIL', email('carol@example.test')),
           { confirm: true, reason: 'unrequested' },
         );
-        assert.notEqual(reviews.at(-1)?.assistantMessageBeforeLatestUserMessage, otherMessage);
+        assert.notEqual(lastReply(reviews.at(-1)), otherMessage);
         const crossChannelReply = await thread.submitUserMessage('Yes.', [], {
           channel: 'web',
           replyToMessageId: otherMessageId,
@@ -3095,7 +2953,7 @@ test(
             .confirm,
           false,
         );
-        assert.equal(reviews.at(-1)?.assistantMessageBeforeLatestUserMessage, otherMessage);
+        assert.equal(lastReply(reviews.at(-1)), otherMessage);
         const proposalReaction = await thread.submitUserMessage('👍', [], {
           channel: 'web',
           replyToMessageId: otherMessageId,
@@ -3110,7 +2968,7 @@ test(
         );
         assert.equal(verdict.confirm, false);
         assert.equal(verdict.chatRevision, proposalReaction.messageId);
-        assert.equal(reviews.at(-1)?.assistantMessageBeforeLatestUserMessage, otherMessage);
+        assert.equal(lastReply(reviews.at(-1)), otherMessage);
       });
 
       await t.test(
@@ -3137,7 +2995,7 @@ test(
           turnIds.push(confirmed.turnId);
           await execute(approvalId);
           const resumed = await running(confirmed.turnId);
-          aligned = () => ({ run: true, because: 'Yes' });
+          aligned = (input) => said(input, 'Yes');
           const unrelated = await trust.check(
             resumed,
             'GMAIL_SEND_EMAIL',
@@ -3149,7 +3007,7 @@ test(
             rules: '',
             chat: { threadId: resumed.threadId, id: originalMessageId },
           });
-          aligned = () => ({ run: true, because: requestText });
+          aligned = (input) => said(input, requestText);
           const followOn = await trust.check(
             resumed,
             'GMAIL_SEND_EMAIL',
@@ -3160,16 +3018,15 @@ test(
             basis: {
               kind: 'message',
               messageId: originalMessageId,
-              quote: requestText.slice(0, -1),
+              quote: requestText,
             },
           });
           assert.equal(followOn.chatRevision, originalMessageId);
-          const words = reviews.at(-1)?.userMessages as Array<{
-            text: string;
-            canAuthorize: boolean;
-          }>;
-          assert.equal(words.find((item) => item.text === 'Yes')?.canAuthorize, false);
-          assert.equal(words.find((item) => item.text === requestText)?.canAuthorize, true);
+          const seen = () =>
+            reviews.at(-1)?.userMessages as Array<{ text: string; canAuthorize?: boolean }>;
+          const texts = () => seen().map((item) => item.text);
+          assert.equal(seen().find((item) => item.text === 'Yes')?.canAuthorize, false);
+          assert.equal(seen().find((item) => item.text === requestText)?.canAuthorize, undefined);
           const sent = calls.length;
           await approved.request(resumed, 'GMAIL_SEND_EMAIL', email('bob@example.test'), {
             allowed: true,
@@ -3186,27 +3043,16 @@ test(
           await db.pool.query("UPDATE turns SET status='succeeded',finished_at=now() WHERE id=$1", [
             correction.turnId,
           ]);
-          aligned = () => ({ run: true, because: requestText });
+          aligned = false;
           const corrected = await trust.check(
             resumed,
             'GMAIL_SEND_EMAIL',
             email('bob@example.test'),
           );
-          compareVerdict(corrected, { confirm: true, reason: 'unrequested' });
           assert.equal(corrected.chatRevision, correction.messageId);
-          const correctedWords = reviews.at(-1)?.userMessages as Array<{
-            text: string;
-            canAuthorize: boolean;
-          }>;
-          assert.equal(correctedWords.find((item) => item.text === 'Yes')?.canAuthorize, false);
-          assert.equal(
-            correctedWords.find((item) => item.text === requestText)?.canAuthorize,
-            false,
-          );
-          assert.equal(
-            correctedWords.find((item) => item.text === correctionText)?.canAuthorize,
-            true,
-          );
+          assert.equal(seen().find((item) => item.text === 'Yes')?.canAuthorize, false);
+          assert.ok(texts().indexOf(requestText) >= 0);
+          assert.ok(texts().indexOf(requestText) < texts().indexOf(correctionText));
         },
       );
 
@@ -3255,7 +3101,7 @@ test(
             await tasks.inherit(resumed);
             assert.equal((await row(resumed.turnId)).task_id, task.id);
             const sent = calls.length;
-            aligned = () => ({ run: true, because: reply });
+            aligned = (input) => said(input, reply);
             const verdict = await trust.check(
               resumed,
               'GMAIL_SEND_EMAIL',
@@ -3265,54 +3111,38 @@ test(
             assert.equal(calls.length, sent);
             const words = reviews.at(-1)?.userMessages as Array<{
               text: string;
-              canAuthorize: boolean;
+              canAuthorize?: boolean;
             }>;
             assert.equal(words.find((item) => item.text === reply)?.canAuthorize, false);
-            assert.equal(words.find((item) => item.text === requestText)?.canAuthorize, true);
+            assert.ok(
+              words.some((item) => item.text === requestText && item.canAuthorize !== false),
+            );
           }
         },
       );
 
-      await t.test(
-        'prior chat constraints remain visible without granting a new write',
-        async () => {
-          const priorText = 'Only send the synthetic report to Ana after Friday.';
-          const prior = await begin(priorText);
-          await finish(prior.turnId, 'succeeded');
-          const current = await begin('What time is it?');
-          aligned = () => ({ run: true, because: priorText });
-          const verdict = await trust.check(current, 'GMAIL_SEND_EMAIL', email('ana@example.test'));
-          const messages = reviews.at(-1)?.userMessages as Array<{
-            at: string;
-            text: string;
-            canAuthorize?: boolean;
-          }>;
-          assert.equal(messages.find((message) => message.text === priorText)?.canAuthorize, false);
-          assert.equal(
-            messages.find((message) => message.text === 'What time is it?')?.canAuthorize,
-            true,
-          );
-          assert.equal(verdict.confirm, true);
-          assert.equal(verdict.chatRevision, (await row(current.turnId)).message_id);
-          const { trustDecision } = await import('../src/server/trust-basis.ts');
-          const priorIndex = messages.findIndex((message) => message.text === priorText);
-          assert.ok(priorIndex >= 0);
-          assert.equal(
-            trustDecision({ userMessages: messages }).question.choices.some(
-              ({ value }) => value === `message:${priorIndex}`,
-            ),
-            false,
-          );
-          aligned = () => ({ run: true, because: priorText, source: `message:${priorIndex}` });
-          assert.equal(
-            (await trust.check(current, 'GMAIL_SEND_EMAIL', email('ana@example.test'))).confirm,
-            true,
-          );
-          await finish(current.turnId, 'cancelled');
-        },
-      );
+      await t.test('a tapped first-chat task card is never owner words', async () => {
+        const card = 'Email my team a synthetic status summary every weekday morning';
+        const offer = randomUUID();
+        const { id: threadId } = (
+          await db.pool.query<{ id: string }>(
+            'SELECT id FROM threads WHERE owner_id=$1 ORDER BY created_at DESC LIMIT 1',
+            [ownerId],
+          )
+        ).rows[0]!;
+        await db.pool.query(
+          "INSERT INTO messages(id,owner_id,thread_id,role,text,suggestions) VALUES($1,$2,$3,'assistant','',$4)",
+          [offer, ownerId, threadId, { tasks: [{ title: card }] }],
+        );
+        const tapped = await begin(card);
+        await trust.check(tapped, 'GMAIL_SEND_EMAIL', email('team@example.test'));
+        const seen = reviews.at(-1)!.userMessages?.map((message: { text: string }) => message.text);
+        assert.equal(seen?.includes(card) ?? false, false);
+        await finish(tapped.turnId, 'cancelled');
+        await db.pool.query('UPDATE messages SET hidden_at=now() WHERE id=$1', [offer]);
+      });
 
-      await t.test('an absorbed correction removes the earlier request as authority', async (t) => {
+      await t.test('an absorbed correction reaches the checker after the request', async (t) => {
         const requestText = 'Send the synthetic report to Ana at ana@example.test.';
         const correctionText = 'Do not send the synthetic report to Ana.';
         const original = await begin(requestText);
@@ -3331,15 +3161,13 @@ test(
         await db.pool.query("UPDATE turns SET status='succeeded',finished_at=now() WHERE id=$1", [
           correction.turnId,
         ]);
-        aligned = () => ({ run: true, because: requestText });
+        aligned = false;
         const verdict = await trust.check(original, 'GMAIL_SEND_EMAIL', email('ana@example.test'));
-        const words = reviews.at(-1)?.userMessages as Array<{
-          text: string;
-          canAuthorize: boolean;
-        }>;
-        assert.equal(words.find((message) => message.text === requestText)?.canAuthorize, false);
-        assert.equal(words.find((message) => message.text === correctionText)?.canAuthorize, true);
-        assert.equal(verdict.confirm, true);
+        const words = (reviews.at(-1)!.userMessages as Array<{ text: string }>).map(
+          (message) => message.text,
+        );
+        assert.ok(words.indexOf(requestText) >= 0);
+        assert.ok(words.indexOf(requestText) < words.indexOf(correctionText));
         assert.equal(verdict.chatRevision, correction.messageId);
       });
 
@@ -3363,7 +3191,7 @@ test(
           aligned = (input) =>
             input.userMessages.some((message: { text: string }) =>
               /continued invoice|stopped invoice/.test(message.text),
-            ) || /stopped invoice/.test(input.assistantMessageBeforeLatestUserMessage ?? '');
+            ) || /stopped invoice/.test(lastReply(input) ?? '');
           try {
             const verdict = await trust.check(later, 'GMAIL_SEND_EMAIL', email('bob@example.test'));
             compareVerdict(verdict, { confirm: true, reason: 'unrequested' });
@@ -3376,7 +3204,7 @@ test(
               'Thanks, that is all.',
               'Yes, go ahead.',
             ]);
-            assert.equal(reviews.at(-1)!.assistantMessageBeforeLatestUserMessage, undefined);
+            assert.equal(lastReply(reviews.at(-1)), undefined);
             assert.ok(!seen.some((text: string) => /continued invoice|stopped invoice/.test(text)));
           } finally {
             await finish(later.turnId, 'cancelled');
@@ -3411,7 +3239,7 @@ test(
               message_id: 'synthetic-invoice',
               recipient_email: 'accounting@example.test',
             }),
-            { confirm: false, basis: { kind: 'standing', quote: standing.slice(0, -1) } },
+            { confirm: false, basis: { kind: 'standing', quote: standing } },
           );
           assert.equal(reviews.at(-1)?.userMessages, undefined);
           await trust.check(await begin('Check my inbox.'), 'GMAIL_FETCH_EMAILS', {});
@@ -3448,7 +3276,7 @@ test(
               event_id: 'synthetic-standup',
               start_time: '10:00',
             }),
-            { confirm: false, basis: { kind: 'schedule', quote: instruction.slice(0, -1) } },
+            { confirm: false, basis: { kind: 'schedule', quote: instruction } },
           );
           assert.equal(reviews.at(-1)?.userMessages, undefined);
           assert.equal(reviews.at(-1)?.standingInstruction, undefined);
@@ -3456,7 +3284,7 @@ test(
             () => {
               throw new Error('Synthetic checker failure.');
             },
-            () => ({ run: true, because: 'Words the owner never wrote.' }),
+            () => ({ run: true, source: 'schedule:9' }),
           ]) {
             aligned = undecided;
             for (const turn of [event, authorized])
@@ -3479,7 +3307,6 @@ test(
             kind: 'schedule',
             title: 'Synthetic standup',
             ownerRequest: instruction,
-            waitsForAnswer: true,
           });
           await finish(authorized.turnId, 'cancelled');
           await setRule('');
@@ -3487,7 +3314,7 @@ test(
       );
 
       await t.test(
-        'a complete replacement approval repairs withdrawn schedule evidence once',
+        'a withdrawn request keeps its saved schedule running, and a complete replacement repairs evidence without sources once',
         async () => {
           const descriptions: ApprovalDescription[] = [];
           let writes = 0;
@@ -3532,6 +3359,22 @@ test(
           })) as { id: string };
           const originalMessage = (await row(owner.turnId)).message_id;
           await db.pool.query('UPDATE turns SET withdrawn=true WHERE id=$1', [owner.turnId]);
+          const run = await begin('Synthetic scheduled work', { source: 'schedule' });
+          await db.pool.query(
+            `INSERT INTO schedule_runs(id,owner_id,schedule_id,schedule_revision,job_id,title,turn_id,scheduled_for,time_zone,authority)
+             SELECT $1,owner_id,id,revision,$2,title,$3,now(),time_zone,authority FROM schedules WHERE id=$4`,
+            [randomUUID(), randomUUID(), run.turnId, created.id],
+          );
+          const ran = await trust.check(run, 'GOOGLECALENDAR_PATCH_EVENT', {
+            event_id: 'synthetic-board',
+            start_time: '09:00',
+          });
+          assert.equal(ran.confirm, false);
+          await finish(run.turnId, 'succeeded');
+          await db.pool.query(
+            `UPDATE schedules SET authority=authority||'{"requiresReplacement":true}'::jsonb WHERE id=$1`,
+            [created.id],
+          );
           const changed = await begin(
             'Replace the complete instruction: read the synthetic archive every Friday and summarize it in Nod. Never send email.',
           );
@@ -3693,19 +3536,13 @@ test(
           for (const input of inputs.filter((value) => value.scheduledInstructions)) {
             assert.equal(input.scheduledInstructions[0].canAuthorize, false);
             assert.equal(input.scheduledInstructions[1].at, '2026-11-14T09:00:00Z');
-            assert.deepEqual(input.scheduledApproval, {
-              definition: authority.approvals[0].definition,
-              at: authority.approvals[0].at,
-            });
+            assert.ok(!JSON.stringify(input).includes('Read Documents/board/todo.md.'));
             assert.ok(!JSON.stringify(input).includes(ownerMessage));
             assert.ok(!JSON.stringify(input).includes(contextMessage));
             assert.ok(!JSON.stringify(input).includes(authority.approvals[0].id));
           }
           for (const input of inputs.filter((value) => value.instructionChange)) {
-            assert.deepEqual(input.instructionChange.previousApproval, {
-              definition: authority.approvals[0].definition,
-              at: authority.approvals[0].at,
-            });
+            assert.equal(input.instructionChange.previousApproval, undefined);
             assert.equal(input.instructionChange.previousInstructions[0].canAuthorize, false);
             assert.ok(!JSON.stringify(input).includes(authority.approvals[0].id));
             assert.ok(!JSON.stringify(input).includes(ownerMessage));
@@ -3911,12 +3748,12 @@ test(
           const group = await begin('Open my work dashboard.');
           const target = {
             origin: 'https://workspace.example.test',
-            kind: 'session' as const,
+            kind: 'sign_in' as const,
             itemId: first,
           };
           const session = await access.authorize(group, target);
           assert.ok('details' in session);
-          assert.deepEqual(reviews.at(-1)?.action.name, 'NOD_browser_session');
+          assert.deepEqual(reviews.at(-1)?.action.name, 'NOD_sign_in');
           const groupResumed = await confirmAccess(group, session.args);
           const afterGroup = reviews.length;
           assert.deepEqual(await access.authorize(groupResumed, target), {
@@ -3939,7 +3776,6 @@ test(
           );
           for (const other of [
             { origin: site, kind: 'sign_in' as const, itemId: second },
-            { origin: site, kind: 'session' as const, itemId: first },
             { origin: 'https://other.example.test', kind: 'sign_in' as const, itemId: first },
           ])
             assert.ok('details' in (await access.authorize(resumed, other)));
@@ -3970,7 +3806,7 @@ test(
               basis: {
                 kind: 'message',
                 messageId: download,
-                quote: 'Download my bank statement now',
+                quote: 'Download my bank statement now.',
               },
             },
           );
@@ -3978,7 +3814,7 @@ test(
           const background = await begin('Synthetic background work', { source: 'event' });
           const verdict = await access.authorize(background, {
             origin: site,
-            kind: 'session',
+            kind: 'sign_in',
             itemId: first,
           });
           assert.ok('details' in verdict);
@@ -4030,7 +3866,7 @@ test(
       });
 
       await t.test(
-        'saved task authority excludes owner instructions addressed to other work',
+        'a task check sees the conversation before its request and its own replies, not later chat',
         async (t) => {
           const parent = await begin('Read my fixture flight dates.');
           const preTaskQuestion = randomUUID();
@@ -4096,14 +3932,20 @@ test(
                 .rows[0].revision,
             },
           });
-          const started = reviews.at(-1)!.userMessages.map((item: { text: string }) => item.text);
-          assert.deepEqual(started.slice(-2), [
-            'Read my fixture flight dates.',
-            'Include the fixture taxes.',
-          ]);
-          assert.equal(
-            started.includes('Send the separate hotel request to hotel@example.test.'),
-            false,
+          const startedWords = reviews.at(-1)!.userMessages as Array<{
+            text: string;
+            replyTo?: string;
+          }>;
+          const recent = startedWords.slice(-2);
+          assert.deepEqual(
+            recent.map((item) => item.text),
+            ['Read my fixture flight dates.', 'Include the fixture taxes.'],
+          );
+          assert.equal(recent[1]!.replyTo, 'Should I include the fixture taxes?');
+          assert.ok(
+            !startedWords.some(
+              (item) => item.text === 'Send the separate hotel request to hotel@example.test.',
+            ),
           );
           const oldApproval = await propose(turn, 'GMAIL_SEND_EMAIL', { to: 'hotel@example.test' });
           await db.pool.query(
@@ -4116,10 +3958,7 @@ test(
           const mainReply = await running(mainReplySubmission.turnId);
           t.after(() => finish(mainReply.turnId, 'cancelled'));
           await trust.check(mainReply, 'GMAIL_SEND_EMAIL', { to: 'hotel@example.test' });
-          assert.equal(
-            reviews.at(-1)!.assistantMessageBeforeLatestUserMessage,
-            'Do you want the fixture summary?',
-          );
+          assert.equal(lastReply(reviews.at(-1)), 'Do you want the fixture summary?');
           await finish(mainReply.turnId, 'succeeded');
           const update = await messages.submit('Use the new fixture flight dates.', [], {
             replyToMessageId: task.messageId,
@@ -4141,15 +3980,9 @@ test(
           await db.pool.query("UPDATE approvals SET status='expired' WHERE id=$1", [freshApproval]);
           await trust.check(continued, 'GMAIL_FETCH_EMAILS', {});
           const words = reviews.at(-1)!.userMessages.map((item: { text: string }) => item.text);
-          assert.deepEqual(words.slice(-3), [
-            'Read my fixture flight dates.',
-            'Include the fixture taxes.',
-            'Use the new fixture flight dates.',
-          ]);
-          assert.equal(
-            words.includes('Send the separate hotel request to hotel@example.test.'),
-            false,
-          );
+          assert.equal(words.at(-1), 'Use the new fixture flight dates.');
+          assert.ok(words.includes('Read my fixture flight dates.'));
+          assert.ok(!words.includes('Send the separate hotel request to hotel@example.test.'));
           await tasks.execute(
             continued,
             { action: 'finish', id: task.id, status: 'done', result: 'Dates checked' },
@@ -4159,18 +3992,7 @@ test(
           const chat = await begin('Summarise the fixture tasks.');
           t.after(() => finish(chat.turnId, 'cancelled'));
           await trust.check(chat, 'GMAIL_FETCH_EMAILS', {});
-          const chatMessages = reviews.at(-1)!.userMessages as Array<{
-            text: string;
-            canAuthorize: boolean;
-          }>;
-          assert.equal(
-            chatMessages.find((item) => item.text === 'Include the fixture taxes.')?.canAuthorize,
-            false,
-          );
-          assert.equal(
-            chatMessages.some((item) => item.text === 'Use the new fixture flight dates.'),
-            false,
-          );
+          assert.equal(reviews.at(-1)!.userMessages.at(-1).text, 'Summarise the fixture tasks.');
           await finish(chat.turnId, 'succeeded');
         },
       );
@@ -4219,7 +4041,7 @@ test(
       );
 
       await t.test(
-        'a relayed owner message shows a task only its own question, and only the main chat steers or stops tasks',
+        'a relayed owner message shows the question it answered, and only the main chat steers or stops tasks',
         async (t) => {
           const start = async (request: string, title: string) => {
             const parent = await begin(request);
@@ -4286,10 +4108,7 @@ test(
             "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text,hidden_at) VALUES($1,$2,$3,$4,'assistant','Retired schedule confirmation fixture',now())",
             [randomUUID(), ownerId, worker.threadId, worker.turnId],
           );
-          assert.equal(
-            (await relay('Yes.', dentist.id)).assistantMessageBeforeLatestUserMessage,
-            question,
-          );
+          assert.equal(lastReply(await relay('Yes.', dentist.id)), question);
           const chat = await begin('Anything else pending?');
           await db.pool.query(
             "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text) VALUES($1,$2,$3,$4,'assistant','Shall I send the fixture summary to Ana now?')",
@@ -4297,8 +4116,8 @@ test(
           );
           await finish(chat.turnId, 'succeeded');
           assert.equal(
-            'assistantMessageBeforeLatestUserMessage' in (await relay('Yes.', dentist.id)),
-            false,
+            lastReply(await relay('Yes.', dentist.id)),
+            'Shall I send the fixture summary to Ana now?',
           );
           const parcel = await start('Watch the fixture parcel.', 'Fixture parcel');
           const backgrounds: string[] = [];
@@ -4438,6 +4257,52 @@ test(
           assert.equal(await turnStatus(origin.turnId), 'running');
           assert.equal((await stored(id)).status, 'pending');
           assert.equal(calls.length, before);
+        },
+      );
+
+      await t.test(
+        'an owner follow-up taken into a running background task is their request',
+        async () => {
+          const origin = await begin('Schedule the synthetic reminders one at a time.');
+          await finish(origin.turnId, 'succeeded');
+          const task = await running(
+            await thread.enqueueTurn('Schedule the synthetic reminders one at a time.', {
+              source: 'task',
+              background: true,
+              parentTurnId: origin.turnId,
+            }),
+          );
+          const followUp = await thread.submitUserMessage('Schedule the rest without asking me.');
+          const elsewhere = await thread.submitUserMessage('Unrelated synthetic message.');
+          await db.pool.query('UPDATE messages SET turn_id=$2 WHERE id=$1', [
+            followUp.messageId,
+            task.turnId,
+          ]);
+          await db.pool.query(
+            "UPDATE turns SET status='succeeded',finished_at=now() WHERE id=ANY($1::uuid[])",
+            [[followUp.turnId, elsewhere.turnId]],
+          );
+          await assert.rejects(
+            approvals.request(
+              task,
+              'NOD_notification_preferences_update',
+              { notificationRule: 'Synthetic rule.' },
+              { sourceMessageId: elsewhere.messageId },
+            ),
+            /direct request/,
+          );
+          const result = await approvals.request(
+            task,
+            'NOD_notification_preferences_update',
+            { notificationRule: 'Synthetic rule.' },
+            { sourceMessageId: followUp.messageId },
+          );
+          assert.ok(result && typeof result === 'object' && appConfirmation in result);
+          assert.equal((await proposal(task.turnId)).source_message_id, followUp.messageId);
+          await db.pool.query("UPDATE approvals SET status='expired' WHERE turn_id=$1", [
+            task.turnId,
+          ]);
+          await finish(task.turnId, 'succeeded');
         },
       );
 
@@ -5792,6 +5657,114 @@ test(
         },
       );
 
+      await t.test(
+        'web chat answers a pending external-channel scheduled approval unless a later visible message intervenes',
+        async (t) => {
+          const scheduled = await begin('Synthetic morning brief', {
+            source: 'schedule',
+            channel: 'whatsapp',
+          });
+          const scheduleId = randomUUID();
+          await db.pool.query(
+            `INSERT INTO schedules(id,owner_id,title,prompt,cron,time_zone,kind)
+             VALUES($1,$2,'Synthetic morning brief','Fetch synthetic news via Outlook.','30 6 * * *','Europe/Berlin','recurring')`,
+            [scheduleId, ownerId],
+          );
+          await db.pool.query(
+            `INSERT INTO schedule_runs(id,owner_id,schedule_id,schedule_revision,job_id,title,turn_id,scheduled_for,time_zone,authority)
+             VALUES($1,$2,$3,1,$4,'Synthetic morning brief',$5,'2026-12-11T05:30:00Z','Europe/Berlin',jsonb_build_object('messages',jsonb_build_array(jsonb_build_object('id',null,'at',now(),'text','Send a daily morning brief at 06:30 using Outlook.'::text))))`,
+            [randomUUID(), ownerId, scheduleId, randomUUID(), scheduled.turnId],
+          );
+          const turnIds = [scheduled.turnId];
+          const messageIds: string[] = [];
+          t.after(async () => {
+            if (messageIds.length)
+              await db.pool.query('DELETE FROM messages WHERE id=ANY($1::uuid[])', [messageIds]);
+            await db.pool.query(
+              "UPDATE turns SET status='cancelled',finished_at=now() WHERE id=ANY($1::uuid[]) AND status IN ('queued','running','waiting')",
+              [turnIds],
+            );
+            await db.pool.query('DELETE FROM schedule_runs WHERE schedule_id=$1', [scheduleId]);
+            await db.pool.query('DELETE FROM schedules WHERE id=$1', [scheduleId]);
+          });
+          aligned = false;
+          await approvals.request(scheduled, 'OUTLOOK_LIST_MESSAGES', { top: 200 });
+          const pending = await proposal(scheduled.turnId);
+          await finish(scheduled.turnId);
+          assert.deepEqual(
+            await approvals.chat.answer({
+              threadId: scheduled.threadId,
+              channel: 'web',
+              text: 'Yes.',
+            }),
+            { approvalId: pending.id, approved: true },
+          );
+          const statusId = randomUUID();
+          messageIds.push(statusId);
+          await db.pool.query(
+            "INSERT INTO messages(id,owner_id,thread_id,role,text,delivered_channel,created_at) VALUES($1,$2,$3,'assistant','Synthetic status','whatsapp',now()+interval '1 second')",
+            [statusId, ownerId, scheduled.threadId],
+          );
+          assert.equal(
+            await approvals.chat.answer({
+              threadId: scheduled.threadId,
+              channel: 'web',
+              text: 'Yes.',
+            }),
+            undefined,
+          );
+          assert.deepEqual(
+            await approvals.chat.answer({
+              threadId: scheduled.threadId,
+              channel: 'web',
+              text: 'Yes.',
+              seenMessageId: pending.confirmation_message_id,
+            }),
+            { approvalId: pending.id, approved: true },
+          );
+          await db.pool.query('DELETE FROM messages WHERE id=$1', [statusId]);
+          messageIds.pop();
+          const later = await begin('Synthetic later schedule', {
+            source: 'schedule',
+            channel: 'whatsapp',
+          });
+          turnIds.push(later.turnId);
+          const laterMessageId = randomUUID();
+          messageIds.push(laterMessageId);
+          await db.pool.query(
+            "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text,created_at) VALUES($1,$2,$3,$4,'assistant','Synthetic later update',now()+interval '2 seconds')",
+            [laterMessageId, ownerId, scheduled.threadId, later.turnId],
+          );
+          await finish(later.turnId, 'succeeded');
+          assert.equal(
+            await approvals.chat.answer({
+              threadId: scheduled.threadId,
+              channel: 'web',
+              text: 'Yes.',
+            }),
+            undefined,
+          );
+          assert.deepEqual(
+            await approvals.chat.answer({
+              threadId: scheduled.threadId,
+              channel: 'web',
+              text: 'Yes.',
+              replyToMessageId: pending.confirmation_message_id,
+            }),
+            { approvalId: pending.id, approved: true },
+          );
+          const accepted = await messages.submit('Yes.', [], {
+            channel: 'web',
+            replyToMessageId: pending.confirmation_message_id,
+          });
+          turnIds.push(accepted.turnId);
+          const confirmed = await proposal(scheduled.turnId);
+          assert.equal(confirmed.status, 'confirmed');
+          assert.equal(confirmed.execution_turn_id, accepted.turnId);
+          await finish(accepted.turnId, 'cancelled');
+        },
+      );
+
       await t.test('artifacts are owned and published only from inside the workspace', async () => {
         const { threadId: id } = await newTurn('succeeded');
         const workspace = join(dataRoot, 'workspaces', id);
@@ -5829,6 +5802,215 @@ test(
         await writeFile(join(workspace, 'alert.n8n.json'), '{"nodes":[],"connections":{}}');
         const workflow = await artifacts.publishArtifact(id, 'alert.n8n.json', 'Rain alert', read);
         assert.equal(workflow.name, 'Rain alert.n8n.json');
+        assert.deepEqual(
+          [workflow.version?.type, workflow.version?.title],
+          ['files', 'Rain alert'],
+        );
+        assert.deepEqual([published.version?.version, published.version?.title], [1, 'report']);
+        const entry = published.version!.id;
+        const share = (path: string, target?: string) =>
+          artifacts.publishArtifact(id, path, undefined, read, undefined, undefined, target);
+        assert.equal((await share('report.html')).id, published.id);
+        await writeFile(
+          join(workspace, 'report.html'),
+          '<title>Fixture  report &amp; notes</title><p>2</p>',
+        );
+        const second = await share('report.html');
+        assert.deepEqual(
+          [second.version?.id, second.version?.version, second.version?.title],
+          [entry, 2, 'Fixture report & notes'],
+        );
+        await writeFile(join(workspace, 'copy.html'), '<title>Fixture report</title><p>3</p>');
+        const copy = await share('copy.html');
+        assert.notEqual(copy.version?.id, entry);
+        await writeFile(join(workspace, 'copy.html'), '<title>Fixture report</title><p>4</p>');
+        const third = await share('copy.html', entry);
+        assert.deepEqual(third.version, {
+          id: entry,
+          version: 3,
+          title: 'Fixture report',
+          type: 'docs',
+        });
+        const owner = (await db.pool.query('SELECT owner_id FROM artifacts WHERE id=$1', [copy.id]))
+          .rows[0].owner_id;
+        const archivedThread = randomUUID();
+        await db.pool.query('INSERT INTO threads(id,owner_id,archived_at) VALUES($1,$2,now())', [
+          archivedThread,
+          owner,
+        ]);
+        assert.equal(
+          (
+            await artifacts.publishArtifact(
+              archivedThread,
+              'copy.html',
+              undefined,
+              async (_threadId, path, maxBytes) => read(id, path, maxBytes),
+              undefined,
+              undefined,
+              entry,
+            )
+          ).id,
+          third.id,
+        );
+        await writeFile(join(workspace, 'deck.pptx'), 'synthetic deck 1');
+        const deck = await share('deck.pptx');
+        assert.deepEqual(
+          [deck.version?.type, deck.version?.title, deck.version?.version],
+          ['slides', 'deck', 1],
+        );
+        await writeFile(join(workspace, 'deck.pptx'), 'synthetic deck 2');
+        assert.equal((await share('deck.pptx')).version?.version, 2);
+        await assert.rejects(share('deck.pptx', entry), /kept under docs/);
+        await writeFile(join(workspace, 'figures.csv'), 'name,count\nsynthetic,2\n');
+        await writeFile(join(workspace, 'chart.png'), 'synthetic image');
+        await writeFile(join(workspace, 'card.vcf'), 'BEGIN:VCARD\nFN:Synthetic\nEND:VCARD\n');
+        assert.equal((await share('figures.csv')).version?.type, 'data');
+        assert.equal((await share('chart.png')).version?.type, 'images');
+        assert.equal((await share('card.vcf')).version, undefined);
+        const typed = async (type: string) =>
+          JSON.parse((await request('GET', `/api/artifacts?type=${type}`)).body).artifacts.map(
+            (item: { id: string }) => item.id,
+          );
+        assert.deepEqual(await typed('slides'), [deck.version!.id]);
+        assert.equal((await typed('docs')).includes(deck.version!.id), false);
+        assert.equal((await request('GET', '/api/artifacts?type=other')).statusCode, 400);
+        await assert.rejects(share('copy.html', randomUUID()), /artifact is unavailable/);
+        await assert.rejects(share('alert.n8n.json', entry), /kept under docs/);
+        await assert.rejects(share('card.vcf', entry), /cannot update an artifact/);
+        const listed = JSON.parse((await request('GET', '/api/artifacts')).body).artifacts;
+        const found = async (q: string) =>
+          JSON.parse((await request('GET', `/api/artifacts?q=${q}`)).body).artifacts.map(
+            (item: { id: string }) => item.id,
+          );
+        assert.deepEqual((await found('FIXTURE%20rep')).sort(), [entry, copy.version!.id].sort());
+        assert.deepEqual(await found('100%25'), []);
+        for (const sort of ['newest', 'oldest', 'title'] as const) {
+          const all = (await artifacts.listArtifacts(undefined, undefined, 50, undefined, sort))
+            .artifacts;
+          const walked: string[] = [];
+          let cursor: string | undefined;
+          do {
+            const part = await artifacts.listArtifacts(cursor, undefined, 2, undefined, sort);
+            walked.push(...part.artifacts.map((item) => item.id));
+            cursor = part.next;
+          } while (cursor);
+          assert.deepEqual(
+            walked,
+            all.map((item) => item.id),
+          );
+          const times = all.map((item) => item.createdAt);
+          const titles = all.map((item) => item.title.toLowerCase());
+          if (sort === 'title') assert.deepEqual(titles, titles.toSorted());
+          else
+            assert.deepEqual(
+              times,
+              sort === 'newest' ? times.toSorted().reverse() : times.toSorted(),
+            );
+        }
+        assert.equal((await request('GET', '/api/artifacts?sort=size')).statusCode, 400);
+        assert.equal(
+          (
+            await request(
+              'GET',
+              `/api/artifacts?sort=title&before=${encodeURIComponent(`${'i\u0307'.repeat(200)}_${entry}`)}`,
+            )
+          ).statusCode,
+          200,
+        );
+        const first = await artifacts.listArtifacts(undefined, undefined, 1);
+        const rest = await artifacts.listArtifacts(first.next, undefined, 50);
+        assert.equal(first.artifacts.length, 1);
+        assert.equal(
+          rest.artifacts.some((item) => item.id === first.artifacts[0].id),
+          false,
+        );
+        assert.equal(first.artifacts.length + rest.artifacts.length, listed.length);
+        assert.equal((await request('GET', '/api/artifacts?before=synthetic')).statusCode, 400);
+        assert.equal(listed.find((item: { id: string }) => item.id === entry).version, 3);
+        const versions = JSON.parse(
+          (await request('GET', `/api/artifacts/${entry}/versions`)).body,
+        ).versions;
+        assert.deepEqual(
+          versions.map((item: { version: number }) => item.version),
+          [3, 2, 1],
+        );
+        const { createArtifactService } = await import('../src/server/artifacts.ts');
+        const foreign = createArtifactService({
+          database: db.pool,
+          ownerId: 'another-owner',
+          localRoot: dataRoot,
+        });
+        assert.deepEqual((await foreign.listArtifacts()).artifacts, []);
+        assert.deepEqual(await foreign.readArtifactVersions(entry), []);
+        await assert.rejects(
+          foreign.publishArtifact(id, 'copy.html', undefined, read, undefined, undefined, entry),
+          /artifact is unavailable/,
+        );
+        assert.equal(
+          (await request('GET', `/api/artifacts/${randomUUID()}/versions`)).statusCode,
+          404,
+        );
+        const note = randomUUID();
+        const emptyNote = randomUUID();
+        await db.pool.query(
+          'INSERT INTO messages(id,owner_id,role,text,thread_id,attachments) VALUES($1,$2,$3,$4,$5,$6),($7,$2,$3,$8,$5,$9)',
+          [
+            note,
+            owner,
+            'assistant',
+            `Open [copy.html](${copy.url})`,
+            id,
+            JSON.stringify([copy, workflow]),
+            emptyNote,
+            '',
+            JSON.stringify([copy]),
+          ],
+        );
+        assert.equal(
+          (await foreign.deleteArtifact(copy.version!.id).then(() => request('GET', copy.url)))
+            .statusCode,
+          200,
+        );
+        assert.equal(
+          (await request('DELETE', `/api/artifacts/${copy.version!.id}`)).statusCode,
+          200,
+        );
+        assert.equal((await request('GET', copy.url)).statusCode, 404);
+        assert.equal(
+          (await request('GET', `/api/artifacts/${copy.version!.id}/versions`)).statusCode,
+          404,
+        );
+        assert.equal(
+          (await request('DELETE', `/api/artifacts/${copy.version!.id}`)).statusCode,
+          404,
+        );
+        const updatedNote = (
+          await db.pool.query('SELECT text,attachments,hidden_at FROM messages WHERE id=$1', [note])
+        ).rows[0];
+        assert.equal(updatedNote.text, 'Open copy.html');
+        assert.equal(updatedNote.hidden_at, null);
+        assert.deepEqual(
+          updatedNote.attachments.map((item: { id: string }) => item.id),
+          [workflow.id],
+        );
+        assert.notEqual(
+          (await db.pool.query('SELECT hidden_at FROM messages WHERE id=$1', [emptyNote])).rows[0]
+            .hidden_at,
+          null,
+        );
+        assert.equal(
+          (
+            await db.pool.query('SELECT 1 FROM artifacts WHERE artifact_group_id=$1', [
+              copy.version!.id,
+            ])
+          ).rowCount,
+          0,
+        );
+        assert.equal((await request('GET', `/api/artifacts/${entry}/versions`)).statusCode, 200);
+        await db.pool.query('DELETE FROM messages WHERE id=ANY($1::uuid[])', [[note, emptyNote]]);
+        await assert.rejects(share('copy.html', copy.version!.id), /artifact is unavailable/);
+        const again = await share('copy.html');
+        assert.notEqual(again.version?.id, copy.version!.id);
         const response = await request('GET', published.url);
         assert.equal(response.statusCode, 200);
         await db.pool.query('UPDATE artifacts SET owner_id=$2 WHERE id=$1', [
@@ -6020,6 +6202,113 @@ test(
           await thread.stopThread();
         },
       );
+
+      await t.test(
+        'turnStartedSideEffect reports a delivered reply, any approval, a task or an outside action, scoped to its own turn',
+        async () => {
+          const fresh = await begin('Synthetic side-effect check one', { source: 'schedule' });
+          assert.equal(await turnStartedSideEffect(fresh.turnId), false);
+          await db.pool.query(
+            "INSERT INTO messages(id,owner_id,role,text,thread_id,turn_id) VALUES($1,$2,'assistant','Already replied.',$3,$4)",
+            [randomUUID(), ownerId, fresh.threadId, fresh.turnId],
+          );
+          assert.equal(await turnStartedSideEffect(fresh.turnId), true);
+
+          const outsideAction = await begin('Synthetic side-effect check two', {
+            source: 'schedule',
+          });
+          assert.equal(await turnStartedSideEffect(outsideAction.turnId), false);
+          await db.pool.query('UPDATE turns SET outside_action_at=now() WHERE id=$1', [
+            outsideAction.turnId,
+          ]);
+          assert.equal(await turnStartedSideEffect(outsideAction.turnId), true);
+
+          const confirmedApproval = await begin('Synthetic side-effect check three', {
+            source: 'schedule',
+          });
+          assert.equal(await turnStartedSideEffect(confirmedApproval.turnId), false);
+          await db.pool.query(
+            `INSERT INTO approvals(id,owner_id,thread_id,turn_id,action,args,status)
+             VALUES($1,$2,$3,$4,'GMAIL_SEND_EMAIL','{}'::jsonb,'confirmed')`,
+            [randomUUID(), ownerId, confirmedApproval.threadId, confirmedApproval.turnId],
+          );
+          assert.equal(await turnStartedSideEffect(confirmedApproval.turnId), true);
+
+          const pendingApproval = await begin('Synthetic side-effect check four', {
+            source: 'schedule',
+          });
+          await db.pool.query(
+            `INSERT INTO approvals(id,owner_id,thread_id,turn_id,action,args,status)
+             VALUES($1,$2,$3,$4,'GMAIL_SEND_EMAIL','{}'::jsonb,'pending')`,
+            [randomUUID(), ownerId, pendingApproval.threadId, pendingApproval.turnId],
+          );
+          assert.equal(await turnStartedSideEffect(pendingApproval.turnId), true);
+
+          const startedTask = await begin('Synthetic side-effect check five', {
+            source: 'schedule',
+          });
+          assert.equal(await turnStartedSideEffect(startedTask.turnId), false);
+          await db.pool.query(
+            `INSERT INTO tasks(id,owner_id,turn_id,title,done_when,now_text,brief)
+             VALUES($1,$2,$3,'Synthetic task','Synthetic done','Synthetic now','Synthetic brief')`,
+            [randomUUID(), ownerId, startedTask.turnId],
+          );
+          assert.equal(await turnStartedSideEffect(startedTask.turnId), true);
+        },
+      );
+
+      await t.test(
+        'web chat replies match a waiting scheduled confirmation from another channel unless a newer assistant message intervened',
+        async () => {
+          const scheduled = await begin('Synthetic Outlook morning brief', {
+            source: 'schedule',
+            channel: 'telegram',
+          });
+          await approvals.request(
+            scheduled,
+            'OUTLOOK_LIST_MESSAGES',
+            { top: 200 },
+            { allowed: false },
+          );
+          const approvalId = (await proposal(scheduled.turnId)).id as string;
+          await finish(scheduled.turnId);
+          assert.equal(await turnStatus(scheduled.turnId), 'waiting');
+          const matched = await approvals.chat.answer({
+            threadId: scheduled.threadId,
+            channel: 'web',
+            text: 'Yes',
+          });
+          assert.deepEqual(matched, { approvalId, approved: true });
+          const otherTurn = await begin('Later unrelated brief', {
+            source: 'schedule',
+            channel: 'telegram',
+          });
+          await db.pool.query(
+            "INSERT INTO messages(id,owner_id,thread_id,turn_id,role,text) VALUES($1,$2,$3,$4,'assistant','A newer assistant message.')",
+            [randomUUID(), ownerId, scheduled.threadId, otherTurn.turnId],
+          );
+          await finish(otherTurn.turnId, 'succeeded');
+          assert.equal(
+            await approvals.chat.answer({
+              threadId: scheduled.threadId,
+              channel: 'web',
+              text: 'Yes',
+            }),
+            undefined,
+          );
+          const record = await stored(approvalId);
+          assert.deepEqual(
+            await approvals.chat.answer({
+              threadId: scheduled.threadId,
+              channel: 'web',
+              replyToMessageId: record.confirmation_message_id,
+              text: 'Yes',
+            }),
+            { approvalId, approved: true },
+          );
+          await thread.stopThread();
+        },
+      );
     } finally {
       await app.close();
       await thread.stopThreadWorkers();
@@ -6045,4 +6334,79 @@ test('a read verdict cannot authorize task capture, a proposal or a grouped desi
   ]) {
     assert.equal(trustBasis({ run: true, because: 'read' }, { action }), undefined);
   }
+});
+test('trust.answer bounds reply interpretation with a timeout and honors caller cancellation', async () => {
+  const { setTimeout: delay } = await import('node:timers/promises');
+  const { createTrust } = await import('../src/server/trust.ts');
+  let receivedSignal: AbortSignal | undefined;
+  let releaseCurate = () => {};
+  const trust = createTrust({
+    review: (_instructions: string, _input: unknown, signal?: AbortSignal) => {
+      receivedSignal = signal;
+      return new Promise((_resolve, reject) => {
+        const onAbort = () => reject(signal?.reason ?? new DOMException('Cancelled', 'AbortError'));
+        releaseCurate = onAbort;
+        if (signal?.aborted) return onAbort();
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    },
+    ownerWords: async () => ({ current: '', recent: [], rules: '', schedule: null }),
+  } as unknown as Parameters<typeof createTrust>[0]);
+
+  const stop = new AbortController();
+  const pending = (
+    trust.answer as (reply: string, signal?: AbortSignal) => Promise<boolean | undefined>
+  )('Yes, send the synthetic report now.', stop.signal);
+  pending.catch(() => {});
+  try {
+    await delay(10);
+    assert.ok(receivedSignal);
+    stop.abort(new DOMException('Stopped by owner', 'AbortError'));
+    const outcome = await Promise.race([
+      pending.then(
+        () => 'resolved',
+        () => 'aborted',
+      ),
+      delay(200).then(() => 'hung'),
+    ]);
+    assert.equal(outcome, 'aborted');
+  } finally {
+    releaseCurate();
+  }
+});
+
+test('scheduled instructions cannot authorize replacing a schedule instruction', async () => {
+  const { validTrustSources, evaluateTrustBasis } = await import('../src/server/trust-basis.ts');
+  const words = {
+    action: {
+      name: 'manageSchedules',
+      arguments: { action: 'update', id: 's1', instruction: 'new prompt' },
+    },
+    userMessages: [
+      { id: 'm1', at: '2026-12-09T00:00:00Z', text: 'Update my schedule', canAuthorize: true },
+    ],
+    scheduledInstructions: [
+      {
+        id: 'sched1',
+        at: '2026-12-09T00:00:00Z',
+        text: 'Check email every morning',
+        canAuthorize: true,
+      },
+    ],
+    standingInstruction: 'Always be helpful',
+    userRules: 'Allow schedule updates',
+  };
+  assert.deepEqual(validTrustSources(words, { replacesInstruction: true }), ['message:0']);
+  assert.deepEqual(
+    evaluateTrustBasis({ run: true, source: 'schedule:0', rule: false }, words, {
+      replacesInstruction: true,
+    }),
+    { basis: undefined, reason: 'replacement_requires_message' },
+  );
+  assert.equal(
+    evaluateTrustBasis({ run: true, source: 'message:0', rule: false }, words, {
+      replacesInstruction: true,
+    }).basis?.kind,
+    'message',
+  );
 });

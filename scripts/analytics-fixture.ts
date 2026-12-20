@@ -111,7 +111,7 @@ const session = () => ({
     usageData,
     traces,
   },
-  capabilities: { developer: true, traces: true, updatesEmail: true },
+  capabilities: { developer: true, turnTraces: false, traces: true, updatesEmail: true },
   analytics: {
     enabled: usageData,
     distinctId: usageData ? `local:${user}` : null,
@@ -418,7 +418,15 @@ const server = createServer(async (request, response) => {
   else if (url.pathname === '/api/privacy')
     json({ content: 'Synthetic analytics validation. All requests stay on localhost.' });
   else if (url.pathname === '/api/memory' && request.method === 'GET')
-    json({ saving: false, sensitive: false, notes: [], archive: [], skills: [] });
+    json({
+      saving: false,
+      sensitive: false,
+      notes: [],
+      archive: [],
+      skills: [],
+      skillArchive: [],
+      addedSkills: [],
+    });
   else if (url.pathname === '/api/trust' && request.method === 'GET')
     json({
       entries: [],

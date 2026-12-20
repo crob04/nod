@@ -1,4 +1,9 @@
-import { addRedactionSpan, redactionMatches, type RedactionSpan } from './redaction-spans.ts';
+import {
+  addRedactionSpan,
+  redactionMatches,
+  renderRedactionSpans,
+  type RedactionSpan,
+} from './redaction-spans.ts';
 export { environmentSecrets } from '../shared/environment-secrets.mjs';
 
 const payloadDefault = 16_384;
@@ -6,19 +11,23 @@ const hidden = '[redacted]';
 const secretNames =
   'password|passwd|pwd|passphrase|secret|clientsecret|authorization|proxyauthorization|cookie|setcookie|apikey|xapikey|xauthtoken|xcsrftoken|csrftoken|sessiontoken|accesskey|privatekey|signingkey|masterkey|vaultkey|token|accesstoken|refreshtoken|idtoken|bottoken|credential|credentials|otp|otpcode|verificationcode|totp|totpsecret|cvv|cvc|pan|cardnumber';
 const secretKey = new RegExp(`^(?:${secretNames})$`, 'i');
-const secretAssignment = new RegExp(
-  String.raw`((["']?)\b(?:${secretNames
+const secretSuffix = new RegExp(
+  `(?:${secretNames
     .split('|')
-    .map((name) => name.split('').join('[-_]?'))
-    .join('|')})\2\s*[:=]\s*)(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s,;}&]+)`,
-  'gi',
+    .map((name) => `${name.length < 5 ? '(?:^|_)' : ''}${name.split('').join('_*')}`)
+    .join('|')})$`,
+  'i',
 );
+const fieldCharacters = String.raw`[\p{L}\p{N}_.$-]`;
+const fieldIdentifier = new RegExp(`^${fieldCharacters}+$`, 'u');
+const assignmentPrefix = new RegExp(
+  String.raw`((["']?)(?<!${fieldCharacters})(${fieldCharacters}+)\2\s*[:=]\s*)`,
+  'gu',
+);
+const assignmentValue = /"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s,;}&]+/y;
 
 const privateKeyStart = '-----BEGIN [^-]*PRIVATE KEY-----';
-const privateKeyBlock = new RegExp(
-  privateKeyStart + String.raw`[\s\S]*?-----END [^-]*PRIVATE KEY-----`,
-  'g',
-);
+const privateKeyPattern = new RegExp(privateKeyStart, 'g');
 const bearerToken = /\bBearer\s+[A-Za-z0-9+/_.=:~-]+/gi;
 const basicToken = /\bBasic\s+([A-Za-z0-9+/_.=:-]+)/gi;
 const privateHeader =
@@ -31,9 +40,39 @@ const base64Data = /\bdata:[^,\s]+;base64,[A-Za-z0-9+/=]+/g;
 
 const tokenShapes = String.raw`\b(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{12,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|glpat-[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b|${privateKeyStart}`;
 export const secretToken = new RegExp(tokenShapes);
+const tokenShapesGlobal = new RegExp(tokenShapes, 'g');
+const secretFieldCache = new Map<string, boolean>();
 
 export function secretField(key: string) {
-  return secretKey.test(key.replace(/[^a-z0-9]/gi, ''));
+  const cached = secretFieldCache.get(key);
+  if (cached !== undefined) return cached;
+  const result =
+    secretKey.test(key.replace(/[^a-z0-9]/gi, '')) ||
+    (fieldIdentifier.test(key) &&
+      secretSuffix.test(
+        key
+          .replace(/([\p{Ll}\p{N}])(\p{Lu})/gu, '$1_$2')
+          .replace(/(\p{Lu})(\p{Lu}\p{Ll})/gu, '$1_$2')
+          .replace(/[^a-z0-9]/gi, '_'),
+      ));
+  if (secretFieldCache.size >= 1024) secretFieldCache.clear();
+  secretFieldCache.set(key, result);
+  return result;
+}
+
+function secretAssignmentSpans(input: string) {
+  if (!input.includes(':') && !input.includes('=')) return [];
+  const spans: RedactionSpan[] = [];
+  assignmentPrefix.lastIndex = 0;
+  for (let match = assignmentPrefix.exec(input); match; match = assignmentPrefix.exec(input)) {
+    if (!secretField(match[3])) continue;
+    assignmentValue.lastIndex = assignmentPrefix.lastIndex;
+    const found = assignmentValue.exec(input);
+    if (!found) continue;
+    addRedactionSpan(spans, found.index, assignmentValue.lastIndex, hidden);
+    assignmentPrefix.lastIndex = assignmentValue.lastIndex;
+  }
+  return spans;
 }
 
 function validBasic(token: string) {
@@ -64,8 +103,18 @@ export function secretTextSpans(input: string) {
         ),
       true,
     );
-  const keyStart = new RegExp(privateKeyStart).exec(input);
-  if (keyStart) addRedactionSpan(spans, keyStart.index, input.length, hidden);
+  if (input.includes('-----BEGIN ')) {
+    let keyEnd = 0;
+    redactionMatches(input, privateKeyPattern, (match) => {
+      if (match.index < keyEnd) return;
+      const bodyStart = match.index + match[0].length;
+      const endMarker = match[0].replace('-----BEGIN ', '-----END ');
+      const end = input.indexOf(endMarker, bodyStart);
+      const nested = input.indexOf('-----BEGIN ', bodyStart);
+      keyEnd = end >= 0 && (nested < 0 || nested > end) ? end + endMarker.length : input.length;
+      addRedactionSpan(spans, match.index, keyEnd, hidden);
+    });
+  }
   whole(bearerToken);
   redactionMatches(
     input,
@@ -76,28 +125,19 @@ export function secretTextSpans(input: string) {
     },
     true,
   );
-  whole(privateHeader);
-  whole(new RegExp(tokenShapes, 'g'));
-  suffix(privateRoute);
-  suffix(privateQuery);
-  suffix(privateUserInfo, 1);
-  suffix(secretAssignment);
-  whole(base64Data, '[binary omitted]');
+  if (input.includes(':')) whole(privateHeader);
+  whole(tokenShapesGlobal);
+  if (input.includes('/')) suffix(privateRoute);
+  if (input.includes('=')) suffix(privateQuery);
+  if (input.includes('://')) suffix(privateUserInfo, 1);
+  for (const span of secretAssignmentSpans(input))
+    addRedactionSpan(spans, span.start, span.end, span.replacement);
+  if (input.includes('data:')) whole(base64Data, '[binary omitted]');
   return spans;
 }
 
 export function redactSecretText(value: string): string {
-  return value
-    .replace(privateKeyBlock, hidden)
-    .replace(bearerToken, hidden)
-    .replace(basicToken, (match, token: string) => (validBasic(token) ? hidden : match))
-    .replace(privateHeader, hidden)
-    .replace(new RegExp(tokenShapes, 'g'), hidden)
-    .replace(privateRoute, '$1[redacted]')
-    .replace(privateQuery, '$1[redacted]')
-    .replace(privateUserInfo, '$1[redacted]@')
-    .replace(secretAssignment, '$1[redacted]')
-    .replace(base64Data, '[binary omitted]');
+  return renderRedactionSpans(value, secretTextSpans(value));
 }
 
 function secretText(secrets: string[], minimumSecretLength = 8) {
@@ -112,8 +152,17 @@ function secretText(secrets: string[], minimumSecretLength = 8) {
     .sort((a, b) => b.length - a.length)
     .map((value) => value.replace(/[.*+?^$()|[\]{}\\]/g, '\\$&'));
   const secretPattern = secretVariants.length ? new RegExp(secretVariants.join('|'), 'g') : null;
-  return (value: string): string =>
-    redactSecretText(secretPattern ? value.replace(secretPattern, hidden) : value);
+  return (value: string): string => {
+    const spans = secretTextSpans(value);
+    if (secretPattern)
+      redactionMatches(
+        value,
+        secretPattern,
+        (match) => addRedactionSpan(spans, match.index, match.index + match[0].length, hidden),
+        true,
+      );
+    return renderRedactionSpans(value, spans);
+  };
 }
 
 function compileRedactor(
@@ -195,21 +244,17 @@ function compileRedactor(
       if (Buffer.isBuffer(item) || item instanceof Uint8Array) return '[binary omitted]';
       if (item instanceof Date) return Number.isFinite(item.getTime()) ? item.toISOString() : null;
       if (Array.isArray(item)) {
-        if (typeof item[0] === 'string' && secretKey.test(item[0].replace(/[^a-z0-9]/gi, '')))
+        if (item.length > 1 && typeof item[0] === 'string' && secretField(item[0]))
           return [text(item[0]), hidden];
         const result = item.slice(0, 100).map((entry) => visit(entry, depth + 1));
         if (item.length > 100) result.push('[truncated]');
         return result;
       }
       const result: Record<string, unknown> = Object.create(null);
-      const namedSecret =
-        'name' in item &&
-        typeof item.name === 'string' &&
-        secretKey.test(item.name.replace(/[^a-z0-9]/gi, ''));
+      const namedSecret = 'name' in item && typeof item.name === 'string' && secretField(item.name);
       for (const [key, entry] of Object.entries(item).slice(0, 100)) {
-        const normalized = key.replace(/[^a-z0-9]/gi, '');
         result[text(key)] =
-          secretKey.test(normalized) || (namedSecret && key === 'value')
+          secretField(key) || (namedSecret && key === 'value')
             ? hidden
             : (key === 'data' &&
                   'type' in item &&
@@ -273,23 +318,16 @@ export function createCommandRedactor(secrets: string[]) {
 
 export function withoutSecretKeys(value: unknown): unknown {
   if (Array.isArray(value)) {
-    const namedSecret =
-      typeof value[0] === 'string' && secretKey.test(value[0].replace(/[^a-z0-9]/gi, ''));
-    return value.map((entry, index) =>
-      namedSecret && index === 1 ? hidden : withoutSecretKeys(entry),
-    );
+    if (value.length > 1 && typeof value[0] === 'string' && secretField(value[0]))
+      return [value[0], hidden];
+    return value.map(withoutSecretKeys);
   }
   if (!value || typeof value !== 'object') return value;
-  const namedSecret =
-    'name' in value &&
-    typeof value.name === 'string' &&
-    secretKey.test(value.name.replace(/[^a-z0-9]/gi, ''));
+  const namedSecret = 'name' in value && typeof value.name === 'string' && secretField(value.name);
   return Object.fromEntries(
     Object.entries(value).map(([key, entry]) => [
       key,
-      secretKey.test(key.replace(/[^a-z0-9]/gi, '')) || (namedSecret && key === 'value')
-        ? hidden
-        : withoutSecretKeys(entry),
+      secretField(key) || (namedSecret && key === 'value') ? hidden : withoutSecretKeys(entry),
     ]),
   );
 }

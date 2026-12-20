@@ -1,5 +1,5 @@
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
-import { mkdir, readFile, readlink, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, readlink, rm, stat, writeFile } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -17,6 +17,8 @@ import type {
   CredentialSubmission,
   BrowserControl,
   BrowserPage,
+  BrowserViewFrame,
+  TypedLogin,
 } from '../../ports/computer.ts';
 import { BrowserActionError } from '../../ports/computer.ts';
 import { fileBytes } from '../../shared/files.ts';
@@ -26,11 +28,13 @@ import { threadIdentity } from '../../ports/thread-identity.ts';
 import { runProcess, serviceEnvironment } from '../process.ts';
 import { createBrowserProxy, browserUrl } from './network.ts';
 import { credentialFields } from './credentials.ts';
-import { openDevtools, type BoundSignInControl } from './devtools.ts';
+import { openDevtools } from './devtools.ts';
+import { watchBrowser } from './browser-watch.ts';
 import {
   createScreenStore,
   daemonDeadline,
   existingDaemonCommand,
+  navigationError,
   DaemonCommandError,
   DaemonTransportError,
   type StoredScreen,
@@ -38,6 +42,7 @@ import {
 import {
   completedDownloads,
   createDownloadCapture,
+  nextDownload,
   decodeDownloadChunk,
   downloadFile,
   downloadName,
@@ -54,13 +59,18 @@ interface BrowserState {
   secrets: Set<string>;
   refs: Map<string, BrowserControl>;
   refVersions: Map<string, number>;
-  typed?: { value: string; origin: string; field: number; fresh: boolean };
+  typed?: { value: string; origin: string; field: number; fresh: boolean; at: number };
+  accounts?: { value: string; origin: string; at: number }[];
   pageSize?: [number, number];
-  signInMethods?: { document: string; origin: string; controls: Map<string, BoundSignInControl> };
+  views?: Set<() => void>;
   privateDocument?: string;
   sealedDocument?: string;
+  checkoutAmounts?: { document: string; amounts: Map<string, number> };
   uploads: Set<string>;
-  proxy?: ReturnType<typeof createBrowserProxy>;
+  root?: string;
+  browser?: string;
+  targetId?: string;
+  seenTabs: Set<string>;
   started: boolean;
   lastUsed: number;
   busy: number;
@@ -68,9 +78,7 @@ interface BrowserState {
   closing: boolean;
   heldAt?: number;
   socket?: string;
-  recovered?: boolean;
   saved: StoredScreen;
-  browserExecutable?: string;
 }
 export interface BrowserDiagnostic {
   at: string;
@@ -91,8 +99,45 @@ const streamFrame = z.object({
   }),
 });
 
+function jpegDimensions(image: Buffer): [number, number] | undefined {
+  if (image.length < 4 || image[0] !== 0xff || image[1] !== 0xd8) return undefined;
+  let offset = 2;
+  while (offset + 8 < image.length) {
+    if (image[offset] !== 0xff) {
+      offset += 1;
+      continue;
+    }
+    while (offset < image.length && image[offset] === 0xff) offset += 1;
+    if (offset >= image.length) break;
+    const marker = image[offset]!;
+    offset += 1;
+    if (marker === 0xd9 || marker === 0xda) break;
+    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    if (offset + 2 > image.length) break;
+    const length = image.readUInt16BE(offset);
+    if (length < 2 || offset + length > image.length) break;
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      if (length < 7) break;
+      const height = image.readUInt16BE(offset + 3);
+      const width = image.readUInt16BE(offset + 5);
+      return width > 0 && height > 0 ? [width, height] : undefined;
+    }
+    offset += length;
+  }
+}
+
+function pageOrigin(url?: string) {
+  try {
+    const value = new URL(url ?? '');
+    return ['http:', 'https:'].includes(value.protocol) ? value.origin : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 const holdMs = 30 * 60_000;
 const snapshotChars = 40_000;
+const actionChars = 10_000;
 
 const withoutPasskeys = `(() => {
   const container = window.CredentialsContainer && CredentialsContainer.prototype;
@@ -153,7 +198,7 @@ export function redactBrowserText(text: string, secrets: Iterable<string>): stri
 }
 
 const browserTabList = z.array(
-  z.object({ tabId: z.string(), active: z.boolean(), url: z.string() }),
+  z.object({ tabId: z.string(), targetId: z.string(), active: z.boolean(), url: z.string() }),
 );
 const browserPoint = z
   .object({ x: z.number().min(0).max(1), y: z.number().min(0).max(1) })
@@ -222,6 +267,14 @@ export function redactBrowserUrl(value: string, secrets: Iterable<string>): stri
   return redactBrowserText(url.href, secrets);
 }
 
+function nativeBinary() {
+  if (process.platform === 'win32') return 'agent-browser-win32-x64.exe';
+  const report = process.report?.getReport() as
+    { header?: { glibcVersionRuntime?: string } } | undefined;
+  const musl = process.platform === 'linux' && !report?.header?.glibcVersionRuntime;
+  return `agent-browser-${process.platform}-${musl ? 'musl-' : ''}${process.arch}`;
+}
+
 export function createAgentBrowserComputer(options: {
   dataRoot: string;
   executable?: string;
@@ -230,6 +283,7 @@ export function createAgentBrowserComputer(options: {
   platform?: NodeJS.Platform;
   headless?: boolean;
   evictIdleMs?: number;
+  submitReadyMs?: number;
   maxLiveSessions?: number;
   viewport?: { width: number; height: number };
   run?: typeof runProcess;
@@ -242,20 +296,31 @@ export function createAgentBrowserComputer(options: {
   let refSequence = 0;
   const discarded = new Set<string>();
   const runtimeRoot = resolve(options.dataRoot, 'runtime');
-  const profilePath = (state: BrowserState) =>
-    resolve(runtimeRoot, 'profiles', state.saved.profileId ?? state.id);
+  const ownerSession = 'owner';
+  const ownerProfile = resolve(runtimeRoot, 'profiles', ownerSession);
+  const attachOnly = resolve(runtimeRoot, 'attach-only');
+  const incomingDownloads = resolve(runtimeRoot, 'incoming-downloads');
+  const owner: {
+    proxy?: ReturnType<typeof createBrowserProxy>;
+    cdpUrl?: string;
+    launching?: Promise<string>;
+    replaced?: boolean;
+    watch?: Awaited<ReturnType<typeof watchBrowser>>;
+    socketDir?: string;
+    restart?: Promise<boolean>;
+    restarted?: number;
+  } = {};
   const screens = createScreenStore(runtimeRoot);
   const screenStatuses = new Map<string, ReturnType<NonNullable<Computer['screenStatus']>>>();
   const namespace = `sk-${createHash('sha256').update(runtimeRoot).digest('hex').slice(0, 12)}`;
   const uploadRoot = resolve('/tmp/nod-browser-uploads', namespace);
   const cacheRoot = resolve('/tmp/nod-browser-cache', namespace);
-  const cachePath = (state: BrowserState) => resolve(cacheRoot, state.id);
   const internalPaths = new RegExp(
     `(?:${[runtimeRoot, uploadRoot, cacheRoot].map((path) => path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})[^\\s'"]*`,
     'g',
   );
   const executable =
-    options.executable ?? resolve(process.cwd(), 'node_modules/.bin/agent-browser');
+    options.executable ?? resolve(process.cwd(), 'node_modules/agent-browser/bin', nativeBinary());
   const run = options.run ?? runProcess;
   const privateNetwork = options.privateNetwork;
   const requestDaemon = (...args: Parameters<typeof existingDaemonCommand>) =>
@@ -272,12 +337,17 @@ export function createAgentBrowserComputer(options: {
   const platform = options.platform ?? process.platform;
   const headed = options.headless === undefined ? platform === 'darwin' : !options.headless;
   const evictIdleMs = options.evictIdleMs ?? 5 * 60_000;
-  const maxLiveSessions = Math.max(1, options.maxLiveSessions ?? 4);
+  const maxLiveSessions =
+    options.maxLiveSessions === undefined
+      ? Number.POSITIVE_INFINITY
+      : Math.max(1, options.maxLiveSessions);
   const holding = (state: BrowserState) =>
-    state.heldAt !== undefined && Date.now() - state.heldAt < holdMs;
+    Boolean(state.views?.size) ||
+    (state.heldAt !== undefined && Date.now() - state.heldAt < holdMs);
   let disposed = false;
   let activeCalls = 0;
   let allocationQueue: Promise<void> = Promise.resolve();
+  const restarting = new Set<BrowserState>();
   async function diagnose<T>(phase: BrowserDiagnostic['phase'], operation: () => Promise<T>) {
     const started = performance.now();
     const record = (outcome: BrowserDiagnostic['outcome']) => {
@@ -345,20 +415,24 @@ export function createAgentBrowserComputer(options: {
         refs: new Map(),
         refVersions: new Map(),
         uploads: new Set(),
+        seenTabs: new Set(),
         started: false,
         lastUsed: Date.now(),
         busy: 0,
         closed: false,
         closing: false,
         saved: { version: 1, url: '', sensitive: false, active: false },
-        browserExecutable: options.browserExecutable,
       };
       browsers.set(id, state);
     }
     return state;
   }
 
-  function serialize<T>(state: BrowserState, operation: () => Promise<T>): Promise<T> {
+  function serialize<T>(
+    state: BrowserState,
+    operation: () => Promise<T>,
+    { persist = true } = {},
+  ): Promise<T> {
     state.busy += 1;
     const execute = async () => {
       if (state.closed || state.closing) {
@@ -367,7 +441,10 @@ export function createAgentBrowserComputer(options: {
       }
       state.lastUsed = Date.now();
       try {
-        return await operation();
+        const result = await operation();
+        if (persist && state.started && !state.closed && !state.closing)
+          await saveState(state).catch(() => {});
+        return result;
       } finally {
         state.busy -= 1;
         state.lastUsed = Date.now();
@@ -382,6 +459,7 @@ export function createAgentBrowserComputer(options: {
   }
 
   async function reserveBrowser(state: BrowserState, signal?: AbortSignal): Promise<void> {
+    const waitDeadline = Date.now() + evictIdleMs + 500;
     const stopped = new Promise<never>((_, reject) => {
       if (signal?.aborted) reject(signal.reason);
       signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
@@ -389,7 +467,10 @@ export function createAgentBrowserComputer(options: {
     stopped.catch(() => {});
     const reserve = () =>
       allocate(async () => {
-        if (state.started || state.saved.navigationFailed) return true;
+        if (state.started || state.saved.navigationFailed) {
+          state.started = true;
+          return true;
+        }
         if (signal?.aborted) return false;
         const occupied = () =>
           [...browsers.values()].filter((entry) => entry.started || entry.saved.navigationFailed);
@@ -411,10 +492,16 @@ export function createAgentBrowserComputer(options: {
           if (!candidate) return false;
           attempted.add(candidate.id);
           try {
-            await closeBrowser(candidate.id, candidate.lastUsed);
-          } catch {
-            throw new Error(
-              'The browser sessions are busy. Finish an open browser task and retry.',
+            await closeBrowser(candidate.id, false, candidate.lastUsed);
+          } catch (error) {
+            throw new BrowserActionError(
+              'browser_sessions_busy',
+              error instanceof Error
+                ? redactBrowserText(error.message, candidate.secrets).replace(
+                    internalPaths,
+                    '[browser data]',
+                  )
+                : undefined,
             );
           }
         }
@@ -427,6 +514,7 @@ export function createAgentBrowserComputer(options: {
     while (!(await Promise.race([reserve(), stopped]))) {
       if (disposed || state.closed || state.closing)
         throw new Error('The browser session has expired. Open the URL again.');
+      if (Date.now() >= waitDeadline) throw new BrowserActionError('browser_sessions_busy');
       await delay(500, undefined, { signal });
     }
   }
@@ -441,49 +529,345 @@ export function createAgentBrowserComputer(options: {
     /^@?(?:ref=)?(e\d+)$/.exec(value?.trim() ?? '')?.[1];
 
   async function shutDown(state: BrowserState) {
+    const socket = state.socket ?? (await daemonSocket(state).catch(() => undefined));
+    for (const tab of sessionTabs(state))
+      if (tab !== state.targetId) await closeTab(tab).catch(() => {});
     try {
+      await command(state, { action: 'tab_close' }, { timeoutMs: 5000 });
       await command(state, { action: 'close' }, { timeoutMs: 5000 });
     } catch {
       await kill(state);
     }
+    if (socket) await rm(socket.replace(/\.sock$/, '.target'), { force: true });
+    forgetTabs(state);
+  }
+
+  function sessionTabs(state: BrowserState) {
+    if (state.root && owner.watch?.open()) return owner.watch.tabs(state.root);
+    return state.targetId ? [state.targetId] : [];
+  }
+
+  function closeTab(tab: string) {
+    if (owner.watch?.open()) return owner.watch.closeTab(tab);
+    if (!owner.cdpUrl) return Promise.resolve({});
+    return ownerCommand(['tab', 'close', tab]).then(() => ({}));
+  }
+
+  function forgetTabs(state: BrowserState) {
+    delete state.root;
+    delete state.targetId;
+    state.seenTabs.clear();
+  }
+
+  async function followTabs(state: BrowserState, signal?: AbortSignal) {
+    if (!state.socket || !state.root || !owner.watch?.open()) return;
+    const tabs = owner.watch.tabs(state.root);
+    const opened = tabs.filter((tab) => !state.seenTabs.has(tab));
+    for (const tab of tabs) state.seenTabs.add(tab);
+    const next =
+      opened.at(-1) ??
+      (state.targetId && tabs.includes(state.targetId) ? state.targetId : tabs.at(-1));
+    if (!next || next === state.targetId) return;
+    try {
+      await requestDaemon(state.socket, { action: 'tab_switch', tabId: next }, signal);
+      state.pageSize = undefined;
+      if (viewport)
+        await requestDaemon(
+          state.socket,
+          { action: 'viewport', width: viewport.width, height: viewport.height },
+          signal,
+        ).catch(() => {});
+    } catch (error) {
+      state.seenTabs.delete(next);
+      if (
+        signal?.aborted ||
+        error instanceof DaemonTransportError ||
+        !state.targetId ||
+        !owner.watch.tabs(state.root).includes(state.targetId)
+      )
+        throw error;
+      return;
+    }
+    state.targetId = next;
+    for (const wake of state.views ?? []) wake();
+  }
+
+  async function owned(pid: number, file: string, marker: string) {
+    return (
+      Number.isInteger(pid) &&
+      pid > 1 &&
+      pid !== process.pid &&
+      (process.platform !== 'linux' ||
+        (await readFile(`/proc/${pid}/${file}`, 'utf8').catch(() => '')).includes(marker))
+    );
+  }
+
+  function signalProcess(pid: number, value: NodeJS.Signals | 0) {
+    try {
+      process.kill(pid, value);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function killGroups(pids: number[]) {
+    for (const pid of pids) {
+      signalProcess(-pid, 'SIGKILL');
+      signalProcess(pid, 'SIGKILL');
+    }
+    for (let waited = 0; waited < 5000 && pids.some((pid) => signalProcess(pid, 0)); waited += 50)
+      await delay(50);
   }
 
   async function kill(state: BrowserState) {
     const socket = state.socket ?? (await daemonSocket(state).catch(() => undefined));
     const pidFile = socket?.replace(/\.sock$/, '.pid');
-    const host = `${hostname()}-`;
-    const profile = profilePath(state);
-    const lock = await readlink(resolve(profile, 'SingletonLock')).catch(() => '');
-    const owned = async (pid: number, file: string, marker: string) =>
-      Number.isInteger(pid) &&
-      pid > 1 &&
-      pid !== process.pid &&
-      (process.platform !== 'linux' ||
-        (await readFile(`/proc/${pid}/${file}`, 'utf8').catch(() => '')).includes(marker));
-    const chrome = lock.startsWith(host) ? Number(lock.slice(host.length)) : 0;
     const daemon = Number(pidFile ? await readFile(pidFile, 'utf8').catch(() => '') : '');
-    const targets = [
-      ...((await owned(chrome, 'cmdline', `--user-data-dir=${profile}\0`)) ? [chrome] : []),
-      ...((await owned(daemon, 'environ', `AGENT_BROWSER_SESSION=${browserSessionId(state.id)}\0`))
+    await killGroups(
+      (await owned(daemon, 'environ', `AGENT_BROWSER_SESSION=${browserSessionId(state.id)}\0`))
         ? [daemon]
-        : []),
-    ];
-    const signal = (pid: number, value: NodeJS.Signals | 0) => {
-      try {
-        process.kill(pid, value);
-        return true;
-      } catch {
-        return false;
-      }
-    };
-    for (const pid of targets) {
-      signal(-pid, 'SIGKILL');
-      signal(pid, 'SIGKILL');
-    }
-    for (let waited = 0; waited < 5000 && targets.some((pid) => signal(pid, 0)); waited += 50)
-      await delay(50);
+        : [],
+    );
     await Promise.all([socket, pidFile].map((path) => path && rm(path, { force: true })));
     delete state.socket;
+    for (const tab of sessionTabs(state)) await closeTab(tab).catch(() => {});
+    forgetTabs(state);
+  }
+
+  async function killOwnerDaemon() {
+    if (!owner.socketDir) return;
+    const base = resolve(owner.socketDir, browserSessionId(ownerSession));
+    const socket = `${base}.sock`;
+    const pidFile = `${base}.pid`;
+    const daemon = Number(await readFile(pidFile, 'utf8').catch(() => ''));
+    await killGroups(
+      (await owned(daemon, 'environ', `AGENT_BROWSER_SESSION=${browserSessionId(ownerSession)}\0`))
+        ? [daemon]
+        : [],
+    );
+    await Promise.all([socket, pidFile].map((path) => rm(path, { force: true })));
+  }
+
+  async function restartOwner(state: BrowserState, signal?: AbortSignal) {
+    const stopped = new Promise<never>((_, reject) =>
+      signal?.addEventListener('abort', () => reject(signal.reason), { once: true }),
+    );
+    stopped.catch(() => {});
+    restarting.add(state);
+    try {
+      owner.restart ??= (async () => {
+        const lock = /^(.+)-(\d+)$/.exec(
+          await readlink(resolve(ownerProfile, 'SingletonLock')).catch(() => ''),
+        );
+        const browser = Number(lock?.[2]);
+        if (
+          lock?.[1] !== hostname() ||
+          !(await owned(browser, 'cmdline', `--user-data-dir=${ownerProfile}\0`)) ||
+          !signalProcess(browser, 0)
+        )
+          return false;
+        const others = () => [...browsers.values()].filter((entry) => !restarting.has(entry));
+        for (let waited = 0; others().some((entry) => entry.busy); waited += 250) {
+          if (waited >= 60_000) return false;
+          await delay(250);
+        }
+        if (others().some((entry) => entry.injecting || holding(entry))) return false;
+        if (Date.now() - (owner.restarted ?? 0) < 600_000) return false;
+        owner.restarted = Date.now();
+        owner.watch?.close();
+        delete owner.cdpUrl;
+        await killGroups([browser]);
+        await killOwnerDaemon();
+        return true;
+      })().finally(() => delete owner.restart);
+      return await Promise.race([owner.restart, stopped]);
+    } finally {
+      restarting.delete(state);
+    }
+  }
+
+  async function ownerCommand(args: string[], signal?: AbortSignal) {
+    const result = await run(
+      executable,
+      ['--namespace', namespace, '--session', browserSessionId(ownerSession), '--json', ...args],
+      { cwd: runtimeRoot, env: serviceEnvironment(), signal, timeoutMs: 15_000 },
+    );
+    const response = JSON.parse(result.stdout.trim() || '{}') as {
+      success?: boolean;
+      data?: Record<string, unknown>;
+      error?: unknown;
+    };
+    if (result.exitCode || response.success === false)
+      throw new DaemonCommandError(typeof response.error === 'string' ? response.error : undefined);
+    return response.data ?? {};
+  }
+
+  async function browserFiles() {
+    await mkdir(runtimeRoot, { recursive: true, mode: 0o700 });
+    const config = resolve(runtimeRoot, 'browser-config.json');
+    await writeFile(config, '{}', { mode: 0o600 });
+    const initScript = resolve(runtimeRoot, 'browser-init.js');
+    await writeFile(initScript, withoutPasskeys, { mode: 0o600 });
+    return { config, initScript };
+  }
+
+  function ownerBrowser(saved: StoredScreen, signal?: AbortSignal): Promise<string> {
+    owner.launching ??= (async () => {
+      if (owner.cdpUrl) {
+        if (!owner.watch?.open()) await watchOwner(owner.cdpUrl).catch(() => {});
+        return owner.cdpUrl;
+      }
+      return launchOwner(saved, signal);
+    })().finally(() => delete owner.launching);
+    return owner.launching;
+  }
+
+  async function launchOwner(saved: StoredScreen, signal?: AbortSignal) {
+    const { config, initScript } = await browserFiles();
+    if (!owner.replaced) {
+      owner.replaced = true;
+      const service = { cwd: runtimeRoot, env: serviceEnvironment(), timeoutMs: 30_000 };
+      await run(executable, ['--namespace', namespace, 'close', '--all'], service).catch(() => {});
+      const info = await run(
+        executable,
+        [
+          '--namespace',
+          namespace,
+          '--session',
+          browserSessionId(ownerSession),
+          'session',
+          'info',
+          '--json',
+        ],
+        service,
+      ).catch(() => undefined);
+      const socketDir = z
+        .object({ data: z.object({ socketDir: z.string() }) })
+        .safeParse(JSON.parse(info?.stdout.trim() || '{}')).data?.data.socketDir;
+      owner.socketDir = socketDir;
+      for (const profile of await readdir(resolve(runtimeRoot, 'profiles')).catch(() => []))
+        if (profile !== ownerSession)
+          await rm(resolve(runtimeRoot, 'profiles', profile), { recursive: true, force: true });
+      if (socketDir)
+        for (const file of await readdir(socketDir).catch(() => []))
+          if (file.endsWith('.target')) await rm(resolve(socketDir, file), { force: true });
+    }
+    owner.proxy ??= createBrowserProxy({ privateNetwork });
+    const proxyUrl = await owner.proxy.url();
+    const lockHost = /^(.+)-\d+$/.exec(
+      await readlink(resolve(ownerProfile, 'SingletonLock')).catch(() => ''),
+    )?.[1];
+    if (lockHost !== undefined && lockHost !== hostname())
+      await rm(resolve(ownerProfile, 'SingletonLock'), { force: true });
+    const timeZone = browserTimeZone(saved.timeZone);
+    const locale = browserLocale(saved.locale);
+    const result = await run(
+      executable,
+      [
+        '--config',
+        config,
+        '--namespace',
+        namespace,
+        '--session',
+        browserSessionId(ownerSession),
+        '--profile',
+        ownerProfile,
+        ...(options.browserExecutable ? ['--executable-path', options.browserExecutable] : []),
+        ...(headed ? ['--headed'] : []),
+        '--no-webmcp',
+        '--init-script',
+        initScript,
+        '--json',
+        '--proxy',
+        proxyUrl,
+        '--proxy-bypass',
+        '<-loopback>',
+        '--download-path',
+        incomingDownloads,
+        '--args',
+        '--disable-quic,--force-webrtc-ip-handling-policy=disable_non_proxied_udp,--disable-background-networking,--disable-crash-reporter,--disable-breakpad,--disable-blink-features=AutomationControlled,--disable-features=BackForwardCache,--disable-background-timer-throttling,--disable-renderer-backgrounding,--disable-backgrounding-occluded-windows' +
+          (platform === 'linux' ? ',--disable-gpu-rasterization,--enable-unsafe-swiftshader' : '') +
+          `,--disk-cache-dir=${cacheRoot},--disk-cache-size=67108864` +
+          (locale ? `,--accept-lang=${locale}` : '') +
+          (sandbox ? '' : ',--no-sandbox') +
+          (headed && platform === 'darwin' ? ',--start-minimized' : ''),
+        '--idle-timeout',
+        '86400s',
+        'open',
+        'about:blank',
+      ],
+      {
+        cwd: runtimeRoot,
+        env: { ...serviceEnvironment(), ...(timeZone && { TZ: timeZone }) },
+        signal,
+        timeoutMs: 90_000,
+      },
+    );
+    let response: { success?: boolean; error?: unknown };
+    try {
+      response = JSON.parse(result.stdout.trim());
+    } catch {
+      throw new Error(
+        'The workspace browser could not respond. Restart its container and try again.',
+      );
+    }
+    if (result.exitCode || response.success === false)
+      throw new BrowserActionError(
+        'browser_start_failed',
+        typeof response.error === 'string'
+          ? redactBrowserText(response.error, []).replace(internalPaths, '[browser data]')
+          : undefined,
+      );
+    const { cdpUrl } = await ownerCommand(['get', 'cdp-url'], signal);
+    if (typeof cdpUrl !== 'string' || !cdpUrl.startsWith('ws://127.0.0.1:'))
+      throw new BrowserActionError('browser_start_failed');
+    await watchOwner(cdpUrl).catch(() => {});
+    owner.cdpUrl = cdpUrl;
+    return cdpUrl;
+  }
+
+  async function watchOwner(cdpUrl: string) {
+    owner.watch?.close();
+    owner.watch = await watchBrowser({
+      cdpUrl,
+      closed: () => {
+        if (owner.cdpUrl === cdpUrl) delete owner.cdpUrl;
+      },
+      changed: () => {
+        for (const state of browsers.values()) for (const wake of state.views ?? []) wake();
+      },
+      incoming: incomingDownloads,
+      initScript: withoutPasskeys,
+      sessions: () =>
+        [...browsers.values()].flatMap((state) =>
+          state.root
+            ? [{ root: state.root, directory: resolve(runtimeRoot, 'downloads', state.id) }]
+            : [],
+        ),
+    });
+  }
+
+  async function downloadChannel() {
+    if (owner.watch?.open()) return;
+    if (!owner.cdpUrl) throw new Error('Open the file website first.');
+    await watchOwner(owner.cdpUrl);
+  }
+
+  async function openWindow(state: BrowserState) {
+    if (!owner.socketDir) return;
+    const window = await owner.watch?.newWindow().catch(() => undefined);
+    if (!window) return;
+    try {
+      await writeFile(
+        resolve(owner.socketDir, `${browserSessionId(state.id)}.target`),
+        JSON.stringify({ targetId: window, url: 'about:blank', pinned: true }),
+        { mode: 0o600 },
+      );
+      return window;
+    } catch {
+      await closeTab(window).catch(() => {});
+    }
   }
 
   async function closeInterruptedBrowser(state: BrowserState) {
@@ -491,19 +875,41 @@ export function createAgentBrowserComputer(options: {
     await shutDown(state);
     state.started = false;
     state.closed = true;
+    state.saved.fenced = true;
     await saveState(state);
+  }
+
+  const readOnlyActions = new Set([
+    'url',
+    'snapshot',
+    'screenshot',
+    'tab_list',
+    'cdp_url',
+    'isenabled',
+    'getattribute',
+    'boundingbox',
+  ]);
+
+  function isReadOnlyAction(request: Record<string, unknown>) {
+    const action = String(request.action);
+    return readOnlyActions.has(action) || (action === 'dialog' && request.response === 'status');
   }
 
   async function drainInterruptedCommand<T>(
     state: BrowserState,
-    action: string,
+    request: Record<string, unknown>,
     operation: () => Promise<T>,
+    readOnly = false,
   ): Promise<T> {
+    const action = String(request.action);
     try {
       return await operation();
     } catch (error) {
       if (
         action === 'close' ||
+        action === 'tab_close' ||
+        readOnly ||
+        isReadOnlyAction(request) ||
         error instanceof DaemonCommandError ||
         error instanceof BrowserActionError
       )
@@ -516,13 +922,30 @@ export function createAgentBrowserComputer(options: {
   async function command(
     state: BrowserState,
     request: Record<string, unknown>,
-    options: { signal?: AbortSignal; maxBytes?: number; timeoutMs?: number } = {},
+    options: {
+      signal?: AbortSignal;
+      maxBytes?: number;
+      timeoutMs?: number;
+      readOnly?: boolean;
+    } = {},
   ): Promise<Record<string, unknown>> {
     options.signal?.throwIfAborted();
     const action = String(request.action);
+    if (state.socket && !['tab_switch', 'tab_close', 'close'].includes(action))
+      await followTabs(state, options.signal);
     if (state.socket) {
-      const result = await drainInterruptedCommand(state, action, () =>
-        requestDaemon(state.socket!, request, options.signal, options.timeoutMs, options.maxBytes),
+      const result = await drainInterruptedCommand(
+        state,
+        request,
+        () =>
+          requestDaemon(
+            state.socket!,
+            request,
+            options.signal,
+            options.timeoutMs,
+            options.maxBytes,
+          ),
+        options.readOnly,
       );
       if (action === 'close') {
         const started = Date.now();
@@ -535,119 +958,108 @@ export function createAgentBrowserComputer(options: {
     }
     if (action !== 'navigate' && action !== 'close')
       throw new Error('Reopen this page before continuing browser actions.');
-    await mkdir(runtimeRoot, { recursive: true, mode: 0o700 });
-    const config = resolve(runtimeRoot, 'browser-config.json');
-    await writeFile(config, '{}', { mode: 0o600 });
-    const initScript = resolve(runtimeRoot, 'browser-init.js');
-    await writeFile(initScript, withoutPasskeys, { mode: 0o600 });
-    state.proxy ??= createBrowserProxy({ privateNetwork });
-    const proxyUrl = await state.proxy.url();
-    const profile = profilePath(state);
-    const lockHost = /^(.+)-\d+$/.exec(
-      await readlink(resolve(profile, 'SingletonLock')).catch(() => ''),
-    )?.[1];
-    if (lockHost !== undefined && lockHost !== hostname())
-      await rm(resolve(profile, 'SingletonLock'), { force: true });
+    const { config, initScript } = await browserFiles();
+    const cdpUrl = await ownerBrowser(state.saved, options.signal);
     const timeZone = browserTimeZone(state.saved.timeZone);
-    const locale = browserLocale(state.saved.locale);
-    const result = await drainInterruptedCommand(state, action, () =>
-      run(
-        executable,
-        [
-          '--config',
-          config,
-          '--namespace',
-          namespace,
-          '--session',
-          browserSessionId(state.id),
-          '--profile',
-          profile,
-          ...(state.browserExecutable ? ['--executable-path', state.browserExecutable] : []),
-          ...(headed ? ['--headed'] : []),
-          '--no-webmcp',
-          '--init-script',
-          initScript,
-          '--json',
-          '--proxy',
-          proxyUrl,
-          '--proxy-bypass',
-          '<-loopback>',
-          '--args',
-          '--disable-quic,--force-webrtc-ip-handling-policy=disable_non_proxied_udp,--disable-background-networking,--disable-crash-reporter,--disable-breakpad,--disable-gpu-rasterization,--enable-unsafe-swiftshader,--disable-blink-features=AutomationControlled,--disable-features=BackForwardCache' +
-            `,--disk-cache-dir=${cachePath(state)},--disk-cache-size=67108864` +
-            (locale ? `,--accept-lang=${locale}` : '') +
-            (sandbox ? '' : ',--no-sandbox') +
-            (headed && platform === 'darwin' ? ',--start-minimized' : '') +
-            (state.saved.restoreSession ? ',--restore-last-session' : ''),
-          '--download-path',
-          resolve(runtimeRoot, 'downloads', state.id),
-          '--idle-timeout',
-          '86400s',
-          ...(action === 'close' ? ['close'] : ['open', String(request.url)]),
-        ],
-        {
-          cwd: runtimeRoot,
-          env: {
-            ...serviceEnvironment(),
-            ...(timeZone && { TZ: timeZone }),
-          },
-          signal: options.signal,
-          timeoutMs: options.timeoutMs ?? daemonDeadline(request) + 30_000,
-        },
-      ),
-    );
-    let response: { success?: boolean; data?: Record<string, unknown>; error?: unknown };
+    const attach = [
+      '--config',
+      config,
+      '--namespace',
+      namespace,
+      '--session',
+      browserSessionId(state.id),
+      '--cdp',
+      cdpUrl,
+      '--pin-tab',
+      '--executable-path',
+      attachOnly,
+      '--init-script',
+      initScript,
+      '--json',
+      '--idle-timeout',
+      '2400s',
+    ];
+    const environment = {
+      cwd: runtimeRoot,
+      env: { ...serviceEnvironment(), ...(timeZone && { TZ: timeZone }) },
+      signal: options.signal,
+    };
+    const window = action === 'close' ? undefined : await openWindow(state);
     try {
-      response = JSON.parse(result.stdout.trim());
-    } catch {
-      throw new Error(
-        'The workspace browser could not respond. Restart its container and try again.',
+      const result = await drainInterruptedCommand(
+        state,
+        request,
+        () =>
+          run(
+            executable,
+            [...attach, ...(action === 'close' ? ['close'] : ['open', String(request.url)])],
+            {
+              ...environment,
+              timeoutMs: options.timeoutMs ?? daemonDeadline(request) + 30_000,
+              maxBytes: options.maxBytes ?? 16 * 1024 * 1024,
+            },
+          ),
+        options.readOnly,
       );
-    }
-    const reason = typeof response.error === 'string' ? response.error : undefined;
-    const failed = Boolean(result.exitCode) || response.success === false;
-    const known =
-      action !== 'navigate' || response.success !== false || reason === undefined
-        ? undefined
-        : /^Navigation failed: net::ERR_[A-Z_]+/.test(reason)
-          ? new BrowserActionError('browser_navigation_failed')
-          : reason.startsWith('Operation timed out.')
-            ? new DaemonCommandError()
-            : undefined;
-    if (action === 'navigate') {
-      await drainInterruptedCommand(state, 'connect', () =>
-        daemonSocket(state, options.signal),
-      ).catch((error: unknown) => {
-        if (!failed) throw error;
-        throw (
-          known ??
-          new BrowserActionError(
-            'browser_start_failed',
-            reason &&
-              redactBrowserText(reason, state.secrets).replace(internalPaths, '[browser data]'),
-          )
+      let response: { success?: boolean; data?: Record<string, unknown>; error?: unknown };
+      try {
+        response = JSON.parse(result.stdout.trim());
+      } catch {
+        throw new Error(
+          'The workspace browser could not respond. Restart its container and try again.',
         );
-      });
-      state.recovered = false;
-      state.pageSize = undefined;
-      if (viewport)
-        await command(
+      }
+      const reason = typeof response.error === 'string' ? response.error : undefined;
+      const failed = Boolean(result.exitCode) || response.success === false;
+      const known =
+        action === 'navigate' && response.success === false ? navigationError(reason) : undefined;
+      if (action === 'navigate') {
+        await drainInterruptedCommand(
           state,
-          { action: 'viewport', width: viewport.width, height: viewport.height },
-          { signal: options.signal },
-        );
+          { action: 'connect' },
+          () => daemonSocket(state, options.signal),
+          options.readOnly,
+        ).catch((error: unknown) => {
+          if (!failed) throw error;
+          throw (
+            known ??
+            new BrowserActionError(
+              'browser_start_failed',
+              reason &&
+                redactBrowserText(reason, state.secrets).replace(internalPaths, '[browser data]'),
+            )
+          );
+        });
+        if (typeof response.data?.targetId === 'string') {
+          state.root = state.targetId = response.data.targetId;
+          state.seenTabs = new Set([state.root]);
+        }
+        state.browser = cdpUrl;
+        state.pageSize = undefined;
+        if (viewport)
+          await command(
+            state,
+            { action: 'viewport', width: viewport.width, height: viewport.height },
+            { signal: options.signal, readOnly: options.readOnly },
+          );
+      }
+      if (known) throw known;
+      if (failed) throw new DaemonCommandError(reason);
+      return response.data ?? {};
+    } finally {
+      if (window && window !== state.root) await closeTab(window).catch(() => {});
+      if (action !== 'close' && state.browser !== cdpUrl && !owner.watch?.open())
+        delete owner.cdpUrl;
     }
-    if (known) throw known;
-    if (failed) throw new DaemonCommandError(reason);
-    return response.data ?? {};
   }
 
   async function evaluate(
     state: BrowserState,
     script: string,
     signal?: AbortSignal,
+    options: { readOnly?: boolean } = {},
   ): Promise<unknown> {
-    return (await command(state, { action: 'evaluate', script }, { signal })).result;
+    return (await command(state, { action: 'evaluate', script }, { signal, ...options })).result;
   }
 
   async function observationCommand(
@@ -715,52 +1127,6 @@ export function createAgentBrowserComputer(options: {
     await screens.save(state.id, state.saved);
   }
 
-  async function recoverBrowser(
-    id: string,
-    allowSensitive = false,
-  ): Promise<BrowserState | undefined> {
-    threadIdentity(id);
-    const existing = browsers.get(id);
-    if (existing) return existing;
-    if (disposed) return undefined;
-    const saved = await screens.load(id);
-    if (
-      !saved ||
-      (!saved.active && !saved.navigationFailed) ||
-      (saved.sensitive && !allowSensitive)
-    )
-      return undefined;
-    try {
-      const result = await run(
-        executable,
-        ['--namespace', namespace, '--session', browserSessionId(id), 'session', 'info', '--json'],
-        {
-          env: serviceEnvironment(),
-          timeoutMs: 5000,
-        },
-      );
-      const response = JSON.parse(result.stdout);
-      const info = response.data;
-      if (
-        result.exitCode ||
-        !response.success ||
-        !info?.active ||
-        info.namespace !== namespace ||
-        info.session !== browserSessionId(id) ||
-        typeof info.socketDir !== 'string'
-      )
-        return undefined;
-      const state = stateFor(id);
-      state.saved = saved;
-      state.socket = resolve(info.socketDir, `${browserSessionId(id)}.sock`);
-      state.recovered = true;
-      state.started = !saved.navigationFailed;
-      return state;
-    } catch {
-      return undefined;
-    }
-  }
-
   async function daemonSocket(state: BrowserState, signal?: AbortSignal): Promise<string> {
     if (state.socket) return state.socket;
     const result = await run(
@@ -818,9 +1184,9 @@ export function createAgentBrowserComputer(options: {
         text: 'The page opened a new tab that has not loaded. Take a snapshot again.',
         url,
       };
-    const scope =
-      input?.action === 'snapshot' && input.selector ? selector(input.selector) : undefined;
-    const offset = input?.action === 'snapshot' ? (input.offset ?? 0) : 0;
+    const full = input?.action === 'snapshot';
+    const scope = full && input.selector ? selector(input.selector) : undefined;
+    const offset = full ? (input.offset ?? 0) : 0;
     if (!Number.isInteger(offset) || offset < 0)
       throw new Error('Choose a non-negative page offset.');
     const snapshot = async () => {
@@ -829,7 +1195,11 @@ export function createAgentBrowserComputer(options: {
         await devtools?.mask(true, [], false, true);
         return await observationCommand(
           state,
-          { action: 'snapshot', urls: true, ...(scope ? { selector: scope } : {}) },
+          {
+            action: 'snapshot',
+            ...(full ? { urls: true } : {}),
+            ...(scope ? { selector: scope } : {}),
+          },
           { signal },
         );
       } finally {
@@ -862,9 +1232,14 @@ export function createAgentBrowserComputer(options: {
         });
       }
     const page = redactBrowserText(String(data.snapshot ?? ''), state.secrets);
-    const end = Math.min(page.length, offset + snapshotChars);
+    const end = Math.min(page.length, offset + (full ? snapshotChars : actionChars));
+    const more = full
+      ? end < page.length
+        ? `; snapshot with offset ${end} continues`
+        : ''
+      : `, links without addresses; snapshot ${end < page.length ? 'reads more of the page with them' : 'adds them'}`;
     return {
-      text: `Page (${offset}-${end} of ${page.length} characters${end < page.length ? `; snapshot with offset ${end} continues` : ''}):\n${page.slice(offset, end)}`,
+      text: `Page (${offset}-${end} of ${page.length} characters${more}):\n${page.slice(offset, end)}`,
       url: redactBrowserUrl(url, state.secrets),
     };
   }
@@ -876,7 +1251,7 @@ export function createAgentBrowserComputer(options: {
   ) {
     const [width, height] = z
       .tuple([z.number().positive(), z.number().positive()])
-      .parse(await evaluate(state, '[innerWidth, innerHeight]', signal));
+      .parse(await evaluate(state, '[innerWidth, innerHeight]', signal, { readOnly: true }));
     const move = (point: { x: number; y: number }) =>
       command(
         state,
@@ -909,33 +1284,67 @@ export function createAgentBrowserComputer(options: {
     }
   }
 
+  async function alive(state: BrowserState) {
+    if (!state.socket || state.browser !== owner.cdpUrl) return false;
+    if (
+      state.root &&
+      owner.watch?.open() &&
+      !(await owner.watch.openTabs(state.root).catch(() => [])).length
+    )
+      return false;
+    return requestDaemon(
+      state.socket,
+      { action: 'dialog', response: 'status' },
+      undefined,
+      5000,
+    ).then(
+      () => true,
+      (error: unknown) => !(error instanceof DaemonTransportError),
+    );
+  }
+
+  async function reopen(id: string, signal?: AbortSignal) {
+    const state = browsers.get(threadIdentity(id));
+    if (state?.started && !state.closing && (await alive(state))) return;
+    if (state?.started && !state.closing) await closeBrowser(id, true);
+    const last = await screens.load(id);
+    if (last?.url && /^https?:/.test(last.url) && !last.navigationFailed && !last.fenced)
+      await browserAction(
+        id,
+        { action: 'open', url: last.url, timeZone: last.timeZone, locale: last.locale },
+        signal,
+        { reopen: true },
+      );
+  }
+
+  async function liveBrowser(id: string, signal?: AbortSignal) {
+    await reopen(id, signal);
+    return browsers.get(threadIdentity(id));
+  }
+
   async function browserAction(
     id: string,
     input: BrowserAction,
     signal?: AbortSignal,
+    mode?: { reopen?: boolean },
   ): Promise<BrowserObservation> {
     if (disposed) throw new Error('The browser service has stopped.');
     const gesture = visualGesture(input);
     if (input.waitMs !== undefined && (!Number.isInteger(input.waitMs) || input.waitMs < 0))
       throw new Error('Choose a non-negative wait.');
-    const savedProfile = input.action === 'open' ? await screens.load(id) : null;
-    if (input.action === 'open' && !browsers.has(id)) await recoverBrowser(id, true);
     const existing = input.action === 'open' ? browsers.get(id) : undefined;
+    const dead = existing?.started && !existing.closing && !(await alive(existing));
     if (
       existing &&
-      (existing.recovered ||
+      (dead ||
         existing.closed ||
         existing.closing ||
         existing.saved.navigationFailed ||
         existing.privateDocument)
     )
-      await closeBrowser(id);
+      await closeBrowser(id, dead);
+    if (input.action !== 'open') await reopen(id, signal);
     const state = stateFor(id);
-    if (input.action === 'open' && savedProfile?.profileId && !state.saved.profileId) {
-      state.saved.profileId = savedProfile.profileId;
-      state.saved.restoreSession = savedProfile.restoreSession;
-      state.saved.sensitive = savedProfile.sensitive;
-    }
     if (input.action !== 'open' && !state.started) {
       const saved = await screens.load(id);
       if (saved?.navigationFailed) state.saved = saved;
@@ -946,11 +1355,6 @@ export function createAgentBrowserComputer(options: {
       signal?.throwIfAborted();
       if (input.action === 'open') {
         const url = browserUrl(input.url ?? '');
-        const previous = state.saved.restoreSession ? state.saved : await screens.load(id);
-        if (previous?.restoreSession) {
-          state.saved.restoreSession = true;
-          state.saved.sensitive = true;
-        }
         if (state.closing || disposed) throw new BrowserLockedError();
         signal?.throwIfAborted();
         const resumeUrl = new URL(url);
@@ -959,15 +1363,31 @@ export function createAgentBrowserComputer(options: {
         if (redactBrowserText(resumeUrl.pathname, state.secrets) !== resumeUrl.pathname)
           resumeUrl.pathname = '/';
         state.saved.resumeUrl = resumeUrl.href;
+        state.saved.fenced = false;
         await reserveBrowser(state, signal);
         if (!state.socket) {
           state.saved.timeZone = browserTimeZone(input.timeZone);
           state.saved.locale = browserLocale(input.locale);
         }
         try {
-          if (!state.socket && viewport)
-            await command(state, { action: 'navigate', url: 'about:blank' }, { signal });
-          await command(state, { action: 'navigate', url: url.href }, { signal });
+          if (!state.socket)
+            await command(
+              state,
+              { action: 'navigate', url: 'about:blank' },
+              { signal, readOnly: mode?.reopen },
+            ).catch(async (error: unknown) => {
+              if (!signal?.aborted && (await restartOwner(state, signal)))
+                throw new BrowserActionError(
+                  'browser_restarted',
+                  error instanceof BrowserActionError ? error.detail : undefined,
+                );
+              throw error;
+            });
+          await command(
+            state,
+            { action: 'navigate', url: url.href, waitUntil: 'domcontentloaded' },
+            { signal, readOnly: mode?.reopen },
+          );
           state.saved.navigationFailed = false;
         } catch (error) {
           if (
@@ -977,10 +1397,12 @@ export function createAgentBrowserComputer(options: {
             !signal?.aborted
           ) {
             try {
-              const loaded = new URL(await currentUrl(state, signal));
-              if (['http:', 'https:'].includes(loaded.protocol)) {
+              if ((await currentUrl(state, signal)) === url.href) {
                 const observation = await observe(state, signal);
-                if (observation.text.slice(observation.text.indexOf('\n') + 1).trim()) {
+                if (
+                  observation.url === redactBrowserUrl(url.href, state.secrets) &&
+                  observation.text.slice(observation.text.indexOf('\n') + 1).trim()
+                ) {
                   state.saved.navigationFailed = false;
                   return {
                     ...observation,
@@ -990,15 +1412,22 @@ export function createAgentBrowserComputer(options: {
               }
             } catch {}
           }
-          if (!signal?.aborted && !state.closing) {
+          if (mode?.reopen) {
+            state.started = false;
+            state.closed = true;
+            await shutDown(state).catch(() => {});
+            if (browsers.get(id) === state) browsers.delete(id);
+          }
+          if (
+            !mode?.reopen &&
+            !signal?.aborted &&
+            !state.closing &&
+            error instanceof BrowserActionError &&
+            error.code === 'browser_navigation_failed'
+          ) {
             state.started = false;
             state.saved.navigationFailed = true;
-            const destination = new URL(url);
-            destination.search = '';
-            destination.hash = '';
-            if (redactBrowserText(destination.pathname, state.secrets) !== destination.pathname)
-              destination.pathname = '/';
-            state.saved.url = destination.href;
+            state.saved.url = resumeUrl.href;
             await saveState(state);
           }
           throw error;
@@ -1017,7 +1446,10 @@ export function createAgentBrowserComputer(options: {
           throw new BrowserActionError('browser_card_paused');
         await onTarget(state, input, signal);
         if (input.action === 'tab_list') {
-          const tabs = await browserTabs(state, signal);
+          const own = sessionTabs(state);
+          const tabs = (await browserTabs(state, signal)).filter((tab) =>
+            own.includes(tab.targetId),
+          );
           return {
             text: tabs
               .map(
@@ -1029,7 +1461,22 @@ export function createAgentBrowserComputer(options: {
           };
         }
         if (input.action === 'tab_switch') {
-          await command(state, { action: 'tab_switch', tabId: input.tabId }, { signal });
+          const own = sessionTabs(state);
+          const tab = (await browserTabs(state, signal)).find(
+            (entry) =>
+              own.includes(entry.targetId) &&
+              (entry.tabId === input.tabId || entry.targetId === input.tabId),
+          );
+          if (!tab) throw new Error('Choose a tab from tab_list.');
+          await command(state, { action: 'tab_switch', tabId: tab.targetId }, { signal });
+          state.targetId = tab.targetId;
+          state.pageSize = undefined;
+          if (viewport)
+            await requestDaemon(
+              await daemonSocket(state, signal),
+              { action: 'viewport', width: viewport.width, height: viewport.height },
+              signal,
+            ).catch(() => {});
         }
         if (input.action === 'click') {
           if (gesture) await movePointer(state, gesture, signal);
@@ -1050,6 +1497,20 @@ export function createAgentBrowserComputer(options: {
               : { action: 'type', selector: target, text },
             { signal },
           );
+          if (
+            input.action === 'fill' &&
+            /^\d{4}-\d{2}(?:-\d{2})?(?:T\d{2}:\d{2}(?::\d{2})?)?$|^\d{4}-W\d{2}$|^\d{2}:\d{2}(?::\d{2})?$/.test(
+              text,
+            )
+          ) {
+            const devtools = await inspector(state, signal).catch(() => undefined);
+            try {
+              await devtools?.fillTemporal(text);
+            } catch {
+            } finally {
+              devtools?.close();
+            }
+          }
         }
         if (input.action === 'scroll')
           await command(
@@ -1079,31 +1540,41 @@ export function createAgentBrowserComputer(options: {
           );
         }
         if (input.action === 'wait') {
+          const conditions = [input.text, input.url, input.load].filter(Boolean).length;
           if (
-            [input.text, input.url, input.load].filter(Boolean).length !== 1 ||
+            conditions > 1 ||
+            (conditions === 0 &&
+              (typeof input.waitMs !== 'number' ||
+                !Number.isFinite(input.waitMs) ||
+                input.waitMs <= 0)) ||
             (input.load && !['load', 'domcontentloaded', 'networkidle'].includes(input.load))
           )
             throw new BrowserActionError('browser_wait_condition_required');
-          try {
-            await command(
-              state,
-              {
-                ...(input.text
-                  ? { action: 'wait', text: input.text }
-                  : input.url
-                    ? { action: 'waitforurl', url: input.url }
-                    : { action: 'waitforloadstate', state: input.load }),
-                ...(input.waitMs === undefined ? {} : { timeout: input.waitMs }),
-              },
-              { signal },
-            );
-          } catch (error) {
-            if (!(error instanceof DaemonCommandError)) throw error;
-            const observation = await observe(state, signal);
-            return {
-              ...observation,
-              text: `The wait condition was not met.\n${observation.text}`,
-            };
+          if (conditions === 0) {
+            await delay(Math.min(input.waitMs!, 10_000), undefined, { signal });
+          } else {
+            try {
+              await command(
+                state,
+                {
+                  ...(input.text
+                    ? { action: 'wait', text: input.text }
+                    : input.url
+                      ? { action: 'waitforurl', url: input.url }
+                      : { action: 'waitforloadstate', state: input.load }),
+                  ...(input.waitMs === undefined ? {} : { timeout: input.waitMs }),
+                },
+                { signal },
+              );
+            } catch (error) {
+              if (!(error instanceof DaemonCommandError)) throw error;
+              const observation = await observe(state, signal);
+              return {
+                ...observation,
+                text: `The wait condition was not met.\n${observation.text}`,
+                unmet: true as const,
+              };
+            }
           }
         }
         if (input.action === 'select') {
@@ -1155,7 +1626,15 @@ export function createAgentBrowserComputer(options: {
               () => undefined,
               (error: unknown) => error,
             );
-            const after = await devtools?.document().catch(() => undefined);
+            let after = await devtools?.document().catch(() => undefined);
+            if (!after && failure instanceof DaemonCommandError) {
+              const fresh = await inspector(state, signal).catch(() => undefined);
+              try {
+                after = await fresh?.document().catch(() => undefined);
+              } finally {
+                fresh?.close();
+              }
+            }
             const moved = Boolean(before && after && before !== after);
             if (failure && !(failure instanceof DaemonCommandError && moved)) throw failure;
             if (moved && (state.saved.scripted || state.sealedDocument)) {
@@ -1204,6 +1683,21 @@ export function createAgentBrowserComputer(options: {
         }
       }
       if (input.waitMs && input.action !== 'wait') await delay(input.waitMs, undefined, { signal });
+      if (input.observe === false) {
+        if (state.injecting || (await privateDocumentOpen(state, signal)))
+          throw new BrowserLockedError();
+        try {
+          const url = await currentUrl(state, signal);
+          return { text: '', url: redactBrowserUrl(url, state.secrets) };
+        } catch (error) {
+          const dialog =
+            error instanceof BrowserActionError &&
+            error.code === 'browser_dialog_open' &&
+            (await pendingDialog(state, signal));
+          if (dialog) return { text: dialog, url: state.saved.url };
+          throw error;
+        }
+      }
       return observe(state, signal, input);
     }).catch((error: unknown) => {
       if (error instanceof DaemonCommandError)
@@ -1222,7 +1716,7 @@ export function createAgentBrowserComputer(options: {
       !/^[^/\\\u0000-\u001f\u007f]{1,200}$/.test(input.name)
     )
       throw new Error(`Choose a file of at most ${fileBytes / 1024 / 1024} MB.`);
-    const state = await recoverBrowser(id);
+    const state = await liveBrowser(id, signal);
     if (!state?.started) throw new Error('Open the upload website first.');
     if (state.injecting) throw new BrowserLockedError();
     return serialize(state, async () => {
@@ -1253,7 +1747,7 @@ export function createAgentBrowserComputer(options: {
   async function download(id: string, input: BrowserDownloadInput, signal?: AbortSignal) {
     if (input.selector && input.url) throw new Error('Choose a download link or URL.');
     if (input.name !== undefined) downloadName(input.name);
-    const state = await recoverBrowser(id);
+    const state = await liveBrowser(id, signal);
     if (!state?.started) throw new Error('Open the file website first.');
     if (state.injecting) throw new BrowserLockedError();
     return serialize(state, async () => {
@@ -1290,17 +1784,15 @@ export function createAgentBrowserComputer(options: {
         }
       }
       if (!url && !target) {
-        const type = await evaluate(state, 'document.contentType', signal);
+        const type = await evaluate(state, 'document.contentType', signal, { readOnly: true });
         if (type === 'application/pdf') url = current;
         else {
-          let files = await completedDownloads(directory);
-          if (!files.length) {
-            await command(state, { action: 'waitfordownload' }, { signal });
-            files = await completedDownloads(directory);
-          }
-          if (!files.length) throw new Error('Choose the specific download link or URL.');
-          const result = await readDownload(directory, files[0]!, input.name);
-          await rm(resolve(directory, files[0]!), { force: true });
+          await downloadChannel();
+          const file =
+            (await completedDownloads(directory))[0] ??
+            (await nextDownload(directory, new Set(), signal));
+          const result = await readDownload(directory, file, input.name);
+          await rm(resolve(directory, file), { force: true });
           signal?.throwIfAborted();
           return result;
         }
@@ -1331,6 +1823,7 @@ export function createAgentBrowserComputer(options: {
             await evaluate(state, `delete window[${JSON.stringify(key)}]`).catch(() => {});
         }
       }
+      await downloadChannel();
       await mkdir(directory, { recursive: true, mode: 0o700 });
       const capture = await createDownloadCapture(directory);
       const anchor = target ? undefined : `nod-download-${randomUUID()}`;
@@ -1348,17 +1841,8 @@ export function createAgentBrowserComputer(options: {
           })()`,
             signal,
           );
-        await command(
-          state,
-          {
-            action: 'download',
-            selector: target ?? `#${anchor}`,
-            path: resolve(directory, capture.file),
-          },
-          { signal },
-        );
-        signal?.throwIfAborted();
-        const result = await readDownload(directory, capture.file, input.name);
+        await command(state, { action: 'click', selector: target ?? `#${anchor}` }, { signal });
+        const result = await readDownload(directory, await capture.next(signal), input.name);
         signal?.throwIfAborted();
         return result;
       } finally {
@@ -1366,7 +1850,7 @@ export function createAgentBrowserComputer(options: {
           if (anchor && !state.closed && !state.closing)
             await evaluate(state, `document.getElementById(${JSON.stringify(anchor)})?.remove()`);
         } finally {
-          await capture.cleanup(state.closed);
+          await capture.cleanup();
         }
       }
     });
@@ -1376,8 +1860,9 @@ export function createAgentBrowserComputer(options: {
     state: BrowserState,
     submitSelector: string | undefined,
     operation: (devtools: Awaited<ReturnType<typeof openDevtools>>, document: string) => Promise<T>,
-    submitOrigins: string[] = [],
+    submitOrigins: string[] | undefined,
     signal?: AbortSignal,
+    beforeSubmit?: (devtools: Awaited<ReturnType<typeof openDevtools>>) => Promise<void>,
   ): Promise<T> {
     if (state.injecting) throw new BrowserLockedError();
     const assertOpen = () => {
@@ -1403,7 +1888,7 @@ export function createAgentBrowserComputer(options: {
               const control = selector(submitSelector);
               assertOpen();
               await devtools.blur();
-              const readyBy = performance.now() + 30_000;
+              const readyBy = performance.now() + (options.submitReadyMs ?? 30_000);
               for (;;) {
                 assertOpen();
                 if ((await devtools.document()) !== document)
@@ -1430,13 +1915,15 @@ export function createAgentBrowserComputer(options: {
                   throw new BrowserActionError('browser_card_disabled');
                 await delay(100, undefined, { signal });
               }
-              const field = await focusField(state, devtools, control);
-              const origin = new URL(await currentUrl(state)).origin;
-              if (
-                (field.origin !== origin && !submitOrigins.includes(field.origin)) ||
-                (await devtools.document()) !== document
-              )
-                throw new Error('The submit control is not on this page.');
+              if (submitOrigins) {
+                const field = await focusField(state, devtools, control);
+                const origin = new URL(await currentUrl(state)).origin;
+                if (
+                  (field.origin !== origin && !submitOrigins.includes(field.origin)) ||
+                  (await devtools.document()) !== document
+                )
+                  throw new Error('The submit control is not on this page.');
+              }
               assertOpen();
               await command(
                 state,
@@ -1446,6 +1933,7 @@ export function createAgentBrowserComputer(options: {
                 },
                 { signal },
               );
+              await beforeSubmit?.(devtools);
               assertOpen();
               await command(state, { action: 'click', selector: control }, { signal });
             }
@@ -1505,7 +1993,7 @@ export function createAgentBrowserComputer(options: {
         await saveState(state);
         return { status: 'submitted' as const };
       },
-      [],
+      undefined,
       signal,
     );
   }
@@ -1543,10 +2031,10 @@ export function createAgentBrowserComputer(options: {
       .object({ cdpUrl: z.string() })
       .passthrough()
       .parse(await command(state, { action: 'cdp_url' }, { signal }));
-    const tab = z
+    const tabs = z
       .array(z.object({ active: z.boolean(), targetId: z.string() }).passthrough())
-      .parse((await command(state, { action: 'tab_list' }, { signal })).tabs)
-      .find((item) => item.active);
+      .parse((await command(state, { action: 'tab_list' }, { signal })).tabs);
+    const tab = tabs.find((item) => item.active);
     if (!tab) throw new Error('The checkout tab is no longer open.');
     return openDevtools(cdpUrl, tab.targetId, signal);
   }
@@ -1572,6 +2060,24 @@ export function createAgentBrowserComputer(options: {
     return document;
   }
 
+  const currency = String.raw`(?:\p{Sc}|\b(?:${Intl.supportedValuesOf('currency').join('|')})\b)`;
+  const digits = String.raw`\d(?:[\d.,'\s\u00a0\u202f]*\d)?`;
+  const moneyAmounts = new RegExp(
+    String.raw`[-−]?${currency}[\s\u00a0\u202f]?${digits}|[-−]?${digits}[\s\u00a0\u202f]?${currency}`,
+    'gu',
+  );
+
+  async function pageAmounts(devtools: Awaited<ReturnType<typeof openDevtools>>) {
+    const read = await devtools.readOnly('document.body ? document.body.innerText : ""');
+    if (typeof read?.value !== 'string') throw new BrowserActionError('browser_card_unread');
+    const amounts = new Map<string, number>();
+    for (const [token] of read.value.matchAll(moneyAmounts)) {
+      const amount = token.replace(/[\s\u00a0\u202f]/g, '');
+      amounts.set(amount, (amounts.get(amount) ?? 0) + 1);
+    }
+    return amounts;
+  }
+
   async function cardDestinations(
     id: string,
     fields: CardFields,
@@ -1584,17 +2090,49 @@ export function createAgentBrowserComputer(options: {
       const devtools = await inspector(state);
       try {
         const document = await checkout(state, devtools);
+        const beforeFrames = await devtools.frameOrigins();
+        const checkFrameRedirect = async () => {
+          const afterFrames = await devtools.frameOrigins();
+          const moved: Array<[string, string]> = [];
+          for (const [frameId, beforeOrigin] of beforeFrames) {
+            const afterOrigin = afterFrames.get(frameId);
+            if (afterOrigin !== undefined && afterOrigin !== beforeOrigin)
+              moved.push([beforeOrigin, afterOrigin]);
+          }
+          if (moved.length) {
+            const from = [...new Set(moved.map(([origin]) => origin))].sort();
+            const to = [...new Set(moved.map(([, origin]) => origin))].sort();
+            throw new BrowserActionError(
+              'browser_card_frame_moved',
+              `Moved from ${from.join(', ')} to ${to.join(', ')}.`,
+            );
+          }
+        };
         const destinations: Partial<Record<keyof CardFields, string>> = {};
         for (const [name, field] of Object.entries(fields) as Array<
           [keyof CardFields, CardExpiryField]
         >)
-          if (field)
-            destinations[name] = (
-              await focusField(state, devtools, typeof field === 'string' ? field : field.selector)
-            ).origin;
+          if (field) {
+            try {
+              destinations[name] = (
+                await focusField(
+                  state,
+                  devtools,
+                  typeof field === 'string' ? field : field.selector,
+                )
+              ).origin;
+            } catch (error) {
+              if (error instanceof BrowserActionError && error.code === 'browser_card_field')
+                await checkFrameRedirect();
+              throw error;
+            }
+            await checkFrameRedirect();
+          }
         await devtools.blur();
+        const amounts = await pageAmounts(devtools);
         if ((await devtools.document()) !== document)
           throw new BrowserActionError('browser_card_changed');
+        state.checkoutAmounts = { document, amounts };
         return { document, destinations };
       } finally {
         devtools.close();
@@ -1683,6 +2221,13 @@ export function createAgentBrowserComputer(options: {
     for (const step of steps)
       if (!input.destinations[step.field])
         throw new Error('The approved card destinations are missing.');
+    const sameAmounts = async (devtools: Awaited<ReturnType<typeof openDevtools>>) => {
+      const approved = state.checkoutAmounts;
+      if (approved?.document !== input.document) throw new BrowserActionError('browser_card_total');
+      for (const [amount, count] of await pageAmounts(devtools))
+        if (count > (approved.amounts.get(amount) ?? 0))
+          throw new BrowserActionError('browser_card_total');
+    };
     await privateEntry(
       state,
       input.submitSelector,
@@ -1712,9 +2257,12 @@ export function createAgentBrowserComputer(options: {
           )
             throw new BrowserActionError('browser_card_site');
         }
+        await devtools.blur();
+        await sameAmounts(devtools);
       },
       steps.map((step) => input.destinations[step.field]!),
       signal,
+      sameAmounts,
     );
   }
 
@@ -1891,10 +2439,10 @@ export function createAgentBrowserComputer(options: {
   }
 
   async function currentPage(id: string, step?: BrowserAction): Promise<BrowserPage> {
-    const state = await recoverBrowser(id);
+    const state = await liveBrowser(id);
     if (state?.saved.navigationFailed || (!state && (await screens.load(id))?.navigationFailed))
       throw new BrowserActionError('browser_navigation_failed');
-    if (!state?.started) throw new Error('Open the login page in this task browser first.');
+    if (!state?.started) throw new BrowserActionError('browser_not_open');
     if (state.injecting) throw new BrowserLockedError();
     return serialize(state, async () => {
       if (state.injecting) throw new BrowserLockedError();
@@ -1927,141 +2475,6 @@ export function createAgentBrowserComputer(options: {
     });
   }
 
-  async function signInMethods(
-    id: string,
-    origin: string,
-    methods: { label: string; selector: string }[],
-    signal?: AbortSignal,
-  ) {
-    signal?.throwIfAborted();
-    if (browserUrl(origin).origin !== origin || !methods.length || methods.length > 10)
-      throw new BrowserActionError('browser_target_changed', undefined, 'invalid_request');
-    const state = await recoverBrowser(id);
-    if (!state?.started)
-      throw new BrowserActionError('browser_target_changed', undefined, 'browser_unavailable');
-    if (state.saved.navigationFailed)
-      throw new BrowserActionError('browser_target_changed', undefined, 'navigation_failed');
-    return serialize(state, async () => {
-      state.signInMethods = undefined;
-      signal?.throwIfAborted();
-      if (state.injecting || (await privateDocumentOpen(state, signal)))
-        throw new BrowserLockedError();
-      if (originOf(await currentUrl(state, signal)) !== origin)
-        throw new BrowserActionError('browser_target_changed', undefined, 'origin_changed');
-      const devtools = await inspector(state, signal);
-      try {
-        const document = await checkout(state, devtools);
-        const controls = new Map<string, BoundSignInControl>();
-        const choices: { id: string; label: string; page: BrowserPage }[] = [];
-        for (const [index, method] of methods.entries()) {
-          signal?.throwIfAborted();
-          const target = selector(method.selector);
-          const ref = referenceOf(target);
-          const observed = ref ? state.refs.get(ref) : undefined;
-          if (ref && !observed)
-            throw new BrowserActionError('browser_target_changed', undefined, 'reference_missing');
-          const refused = (guard: BrowserActionError['signInGuard']) =>
-            new BrowserActionError(
-              'browser_sign_in_choice',
-              `Choice ${index + 1} of ${methods.length}.`,
-              guard,
-            );
-          const control = await (async () =>
-            devtools.signInControl(ref ? await pointOf(state, ref) : { selector: target }))().catch(
-            (error: unknown) => {
-              throw error instanceof BrowserActionError && error.code === 'browser_sign_in_choice'
-                ? refused(error.signInGuard)
-                : error;
-            },
-          );
-          if (control.origin !== origin) throw refused('choice_foreign_origin');
-          if (
-            [...controls.values()].some(
-              (previous) => previous.backendNodeId === control.backendNodeId,
-            )
-          )
-            throw new BrowserActionError('browser_target_changed', undefined, 'choice_duplicate');
-          const methodId = randomUUID();
-          controls.set(methodId, control);
-          const page: BrowserPage = {
-            origin,
-            url: redactBrowserUrl(control.url, state.secrets),
-            controls: control.controls.map((item) => ({
-              role: item.role,
-              name: redactBrowserText(item.name, state.secrets).slice(0, 300),
-            })),
-            ...(control.submits
-              ? {
-                  submits: {
-                    method: control.submits.method,
-                    to: redactBrowserUrl(control.submits.to, state.secrets),
-                  },
-                }
-              : {}),
-          };
-          const bound = page.controls![0]!;
-          if (observed && (observed.role !== bound.role || observed.name !== bound.name))
-            throw new BrowserActionError('browser_target_changed', undefined, 'control_changed');
-          choices.push({ id: methodId, label: bound.name, page });
-        }
-        if ((await devtools.document()) !== document)
-          throw new BrowserActionError('browser_target_changed', undefined, 'document_changed');
-        state.signInMethods = { document, origin, controls };
-        return { document, methods: choices };
-      } finally {
-        devtools.close();
-      }
-    });
-  }
-
-  async function selectSignInMethod(
-    id: string,
-    input: { origin: string; document: string; methodId: string },
-    signal?: AbortSignal,
-  ) {
-    signal?.throwIfAborted();
-    const state = browsers.get(threadIdentity(id));
-    if (!state?.started)
-      throw new BrowserActionError('browser_target_changed', undefined, 'browser_unavailable');
-    await serialize(state, async () => {
-      signal?.throwIfAborted();
-      const batch = state.signInMethods;
-      state.signInMethods = undefined;
-      const control = batch?.controls.get(input.methodId);
-      if (!batch)
-        throw new BrowserActionError('browser_target_changed', undefined, 'selection_missing');
-      if (!control)
-        throw new BrowserActionError('browser_target_changed', undefined, 'selection_unknown');
-      if (batch.origin !== input.origin)
-        throw new BrowserActionError(
-          'browser_target_changed',
-          undefined,
-          'selection_origin_changed',
-        );
-      if (batch.document !== input.document)
-        throw new BrowserActionError(
-          'browser_target_changed',
-          undefined,
-          'selection_document_changed',
-        );
-      if (state.saved.navigationFailed)
-        throw new BrowserActionError('browser_target_changed', undefined, 'navigation_failed');
-      if (state.injecting || (await privateDocumentOpen(state, signal)))
-        throw new BrowserLockedError();
-      const devtools = await inspector(state, signal);
-      try {
-        if ((await checkout(state, devtools)) !== batch.document)
-          throw new BrowserActionError('browser_target_changed', undefined, 'document_changed');
-        if (originOf(await currentUrl(state, signal)) !== batch.origin)
-          throw new BrowserActionError('browser_target_changed', undefined, 'origin_changed');
-        signal?.throwIfAborted();
-        await devtools.selectSignInControl(control);
-      } finally {
-        devtools.close();
-      }
-    });
-  }
-
   async function hold(id: string, held: boolean): Promise<void> {
     const state = browsers.get(threadIdentity(id));
     if (!state?.started) return;
@@ -2077,8 +2490,6 @@ export function createAgentBrowserComputer(options: {
 
   async function captureScreen(state: BrowserState, signal?: AbortSignal): Promise<Buffer> {
     if (state.saved.navigationFailed) throw new BrowserActionError('browser_navigation_failed');
-    if (state.recovered && state.saved.sensitive && !state.secrets.size)
-      throw new Error('Reopen the login page before continuing this browser session.');
     await currentUrl(state, signal);
     if (await privateDocumentOpen(state, signal)) throw new BrowserLockedError();
     const path = resolve(runtimeRoot, `screen-${state.id}.capture.png`);
@@ -2121,12 +2532,17 @@ export function createAgentBrowserComputer(options: {
     input: BrowserHandoffInput,
     signal?: AbortSignal,
   ): Promise<string | void> {
-    const state = await recoverBrowser(id);
-    if (!state?.started) throw new Error('Open a page in this task browser first.');
+    const state = browsers.get(threadIdentity(id));
+    if (!state) throw new BrowserActionError('browser_not_open');
     if (state.injecting) throw new BrowserLockedError();
-    return serialize(state, async () => {
+    const applyInput = async () => {
+      signal?.throwIfAborted();
+      const socket = state.socket;
+      if (!state.started || !socket || state.browser !== owner.cdpUrl)
+        throw new BrowserActionError('browser_not_open');
       if (state.injecting) throw new BrowserLockedError();
       if (await privateDocumentOpen(state, signal)) throw new BrowserLockedError();
+      await followTabs(state, signal);
       if (input.type === 'copy') {
         const devtools = await inspector(state, signal);
         try {
@@ -2135,11 +2551,10 @@ export function createAgentBrowserComputer(options: {
           devtools.close();
         }
       }
-      const socket = await daemonSocket(state, signal);
       if (input.type === 'mouse') {
         const [width, height] = (state.pageSize ??= z
           .tuple([z.number().positive(), z.number().positive()])
-          .parse(await evaluate(state, '[innerWidth, innerHeight]', signal)));
+          .parse(await evaluate(state, '[innerWidth, innerHeight]', signal, { readOnly: true })));
         await requestDaemon(
           socket,
           { action: 'mousemove', x: Math.round(input.x * width), y: Math.round(input.y * height) },
@@ -2158,130 +2573,222 @@ export function createAgentBrowserComputer(options: {
           { action: 'wheel', deltaX: input.deltaX, deltaY: input.deltaY },
           signal,
         );
-      if (input.type === 'text') {
+      if (input.type === 'text')
         await requestDaemon(
           socket,
           { action: 'keyboard', subaction: 'type', text: input.text },
           signal,
         );
-        const typed = await evaluate(
-          state,
-          "(() => { const field = document.activeElement; return field instanceof HTMLInputElement && field.type === 'password' ? [field.value, [...document.querySelectorAll('input[type=\"password\"]')].indexOf(field)] : null; })()",
-          signal,
-        );
-        const [secret, field] = z.tuple([z.string(), z.number()]).catch(['', -1]).parse(typed);
-        if (secret) {
-          const origin = new URL(await currentUrl(state, signal)).origin;
-          const earlier = state.typed;
-          if (
-            earlier?.fresh &&
-            earlier.origin === origin &&
-            earlier.field === field &&
-            secret.startsWith(earlier.value)
-          )
-            state.secrets.delete(earlier.value);
-          state.typed = { value: secret, origin, field, fresh: !state.secrets.has(secret) };
-          state.secrets.add(secret);
-          await saveState(state);
-        }
-      }
       if (input.type === 'key')
         await requestDaemon(socket, { action: 'press', key: input.key }, signal);
-    });
+      if (input.type !== 'text' && input.type !== 'key') return;
+      const read = z
+        .tuple([z.string(), z.string(), z.number().nullable()])
+        .nullable()
+        .catch(null)
+        .parse(
+          await evaluate(
+            state,
+            "(() => { const field = document.activeElement; if (!(field instanceof HTMLInputElement)) return null; if (field.type === 'password') return [location.origin, field.value, [...document.querySelectorAll('input[type=\"password\"]')].indexOf(field)]; return ['email', 'text', 'tel'].includes(field.type) ? [location.origin, field.value, null] : null; })()",
+            signal,
+            { readOnly: true },
+          ).catch(() => null),
+        );
+      if (!read?.[1]) return;
+      const [origin, value, field] = read;
+      if (field === null) {
+        state.accounts = [...(state.accounts ?? []), { value, origin, at: Date.now() }].slice(-5);
+        return;
+      }
+      const earlier = state.typed;
+      if (
+        earlier?.fresh &&
+        earlier.origin === origin &&
+        earlier.field === field &&
+        value.startsWith(earlier.value)
+      )
+        state.secrets.delete(earlier.value);
+      state.typed = { value, origin, field, fresh: !state.secrets.has(value), at: Date.now() };
+      state.secrets.add(value);
+      await saveState(state);
+    };
+    return serialize(state, applyInput, { persist: false });
   }
 
-  async function* view(id: string, signal: AbortSignal): AsyncGenerator<Buffer> {
-    const state = await recoverBrowser(id);
+  async function typedLogin(id: string, since: number): Promise<TypedLogin | undefined> {
+    const state = browsers.get(threadIdentity(id));
+    const typed = state?.typed;
+    if (!typed || typed.at < since) return undefined;
+    const account = state.accounts?.findLast(
+      (entry) => entry.origin === typed.origin && entry.at >= since && entry.at <= typed.at,
+    );
+    return { origin: typed.origin, username: account?.value ?? '', password: typed.value };
+  }
+
+  async function* view(id: string, signal: AbortSignal): AsyncGenerator<BrowserViewFrame> {
+    const state = await liveBrowser(id, signal);
     if (!state?.started) throw new Error('Open a page in this task browser first.');
-    if (state.recovered && state.saved.sensitive && !state.secrets.size)
-      throw new Error('Reopen the login page before continuing this browser session.');
+    await serialize(state, () => followTabs(state, signal)).catch(() => {});
     const { port } = z
       .object({ port: z.number().int().min(1).max(65_535) })
       .parse(
         await requestDaemon(await daemonSocket(state, signal), { action: 'stream_status' }, signal),
       );
-    const socket = new WebSocket(`ws://127.0.0.1:${port}/?pacing=ack&maxFps=30`);
     let latest: z.infer<typeof streamFrame> | undefined;
+    let shownTarget = state.targetId;
+    let origin: string | undefined;
+    let checked = 0;
+    let tabsChanged = false;
     let open = true;
     let wake = () => {};
     const stop = () => {
       open = false;
       wake();
     };
-    socket.addEventListener('message', (event) => {
-      try {
-        const frame = streamFrame.safeParse(JSON.parse(String(event.data)));
-        if (!frame.success) return;
-        latest = frame.data;
-        wake();
-      } catch {
-        return;
+    const notifyTabs = () => {
+      tabsChanged = true;
+      wake();
+    };
+    const connectStream = () => {
+      const current = new WebSocket(`ws://127.0.0.1:${port}/?pacing=ack&maxFps=30`);
+      current.addEventListener('message', (event) => {
+        if (current !== socket) return;
+        try {
+          const message = JSON.parse(String(event.data));
+          const frame = streamFrame.safeParse(message);
+          if (!frame.success) return;
+          latest = frame.data;
+          wake();
+        } catch {
+          return;
+        }
+      });
+      current.addEventListener('close', () => {
+        if (current === socket) stop();
+      });
+      current.addEventListener('error', () => {
+        if (current === socket) stop();
+      });
+      return current;
+    };
+    signal.throwIfAborted();
+    let socket: WebSocket | undefined = connectStream();
+    const rebindStream = async () => {
+      const previous = socket;
+      socket = undefined;
+      latest = undefined;
+      if (previous && previous.readyState !== WebSocket.CLOSED) {
+        await new Promise<void>((resolve) => {
+          const finish = () => {
+            signal.removeEventListener('abort', finish);
+            previous.removeEventListener('close', finish);
+            resolve();
+          };
+          signal.addEventListener('abort', finish, { once: true });
+          previous.addEventListener('close', finish, { once: true });
+          previous.close();
+          if (signal.aborted) finish();
+        });
       }
-    });
-    socket.addEventListener('close', stop);
-    socket.addEventListener('error', stop);
+      if (!open || signal.aborted) return;
+      socket = connectStream();
+    };
     signal.addEventListener('abort', stop, { once: true });
+    (state.views ??= new Set()).add(notifyTabs);
     try {
       while (open) {
         const frame = latest;
         latest = undefined;
         if (!frame) {
+          if (tabsChanged) {
+            tabsChanged = false;
+            const previous = shownTarget;
+            origin = pageOrigin(
+              await serialize(state, () => currentUrl(state, signal)).catch(() => undefined),
+            );
+            shownTarget = state.targetId;
+            checked = Date.now();
+            if (shownTarget !== previous) await rebindStream();
+            continue;
+          }
           await new Promise<void>((resolve) => (wake = resolve));
           continue;
         }
-        state.pageSize = [
-          frame.metadata.deviceWidth / frame.metadata.pageScaleFactor,
-          frame.metadata.deviceHeight / frame.metadata.pageScaleFactor,
+        const checkTabs = tabsChanged || Date.now() - checked > 500;
+        tabsChanged = false;
+        if (checkTabs) {
+          const previous = shownTarget;
+          checked = Date.now();
+          origin = pageOrigin(
+            await serialize(state, () => currentUrl(state, signal)).catch(() => undefined),
+          );
+          shownTarget = state.targetId;
+          if (shownTarget !== previous) {
+            await rebindStream();
+            continue;
+          }
+        }
+        const image = Buffer.from(frame.data, 'base64');
+        const rendered = jpegDimensions(image);
+        const scale = frame.metadata.pageScaleFactor;
+        const device: [number, number] = [
+          frame.metadata.deviceWidth / scale,
+          frame.metadata.deviceHeight / scale,
         ];
+        state.pageSize =
+          rendered &&
+          (Math.abs(rendered[0] - frame.metadata.deviceWidth) > 2 ||
+            Math.abs(rendered[1] - frame.metadata.deviceHeight) > 2) &&
+          Math.abs(rendered[0] * device[1] - rendered[1] * device[0]) >
+            rendered[0] * device[1] * 0.02
+            ? [rendered[0] / scale, rendered[1] / scale]
+            : device;
+        if (!open) break;
         if (!state.injecting && !(await privateDocumentOpen(state, signal)))
-          yield Buffer.from(frame.data, 'base64');
-        if (socket.readyState === WebSocket.OPEN)
+          yield { image, ...(origin ? { origin } : {}) };
+        if (socket?.readyState === WebSocket.OPEN)
           socket.send(JSON.stringify({ type: 'ack', seq: frame.seq }));
       }
     } finally {
+      state.views?.delete(notifyTabs);
       signal.removeEventListener('abort', stop);
-      socket.close();
+      socket?.close();
     }
   }
 
   async function getScreenshot(id: string, signal?: AbortSignal): Promise<Buffer | null> {
-    const state = await recoverBrowser(id);
+    const state = browsers.get(threadIdentity(id));
     if (!state?.started) return lastKnownScreen(id);
     if (state.injecting) throw new BrowserLockedError();
     return serialize(state, async () => {
       if (state.injecting) throw new BrowserLockedError();
       signal?.throwIfAborted();
-      try {
-        return await captureScreen(state, signal);
-      } catch (error) {
-        signal?.throwIfAborted();
-        if (!state.recovered || error instanceof BrowserLockedError) throw error;
-        return lastKnownScreen(id);
-      }
+      return captureScreen(state, signal);
     });
   }
 
-  async function closeBrowser(id: string, idleAt?: number): Promise<void> {
-    const state = browsers.get(threadIdentity(id)) ?? (await recoverBrowser(id, true));
+  async function closeBrowser(id: string, stale = false, idleAt?: number): Promise<void> {
+    const state = browsers.get(threadIdentity(id));
     if (!state) return;
     if (idleAt === undefined) state.closing = true;
     const close = async () => {
       if (browsers.get(id) !== state) return;
-      if (idleAt !== undefined && (state.lastUsed !== idleAt || state.busy || state.injecting))
+      if (
+        idleAt !== undefined &&
+        (state.lastUsed !== idleAt || state.busy || state.injecting || holding(state))
+      )
         return;
       state.closing = true;
-      if (state.started && !state.closed && !state.injecting)
+      if (!stale && state.started && !state.closed && !state.injecting)
         await captureScreen(state).catch(() => {});
       state.closed = true;
       if (state.started || state.saved.navigationFailed) await shutDown(state);
       state.started = false;
-      await state.proxy?.dispose();
       await saveState(state);
       state.secrets.clear();
       delete state.sealedDocument;
       for (const directory of state.uploads) await rm(directory, { recursive: true, force: true });
       state.uploads.clear();
-      await rm(cachePath(state), { recursive: true, force: true });
       if (browsers.get(id) === state) browsers.delete(id);
       screenStatuses.set(
         id,
@@ -2298,67 +2805,6 @@ export function createAgentBrowserComputer(options: {
     await pending;
   }
 
-  async function bindProfile(id: string, rawProfileId: string): Promise<void> {
-    const profileId = z.uuid().parse(rawProfileId);
-    assertNotDiscarded(id);
-    await allocate(async () => {
-      assertNotDiscarded(id);
-      const previous = browsers.get(id) ?? (await recoverBrowser(id, true));
-      if (previous?.saved.profileId === profileId) {
-        if (!previous.saved.restoreSession) {
-          previous.saved.restoreSession = true;
-          previous.saved.sensitive = true;
-          previous.saved.capturedAt = undefined;
-          await screens.clearImage(id);
-          await saveState(previous);
-        }
-        return;
-      }
-      if (previous?.injecting) throw new BrowserLockedError();
-      if (previous) await closeBrowser(id);
-      const relatedIds = await screens.profileScreens(profileId);
-      for (const otherId of relatedIds) {
-        if (otherId === id) continue;
-        const other = browsers.get(otherId) ?? (await recoverBrowser(otherId, true));
-        if (!other) continue;
-        if (other.busy || other.injecting || holding(other)) throw new BrowserLockedError();
-        await closeBrowser(otherId);
-      }
-      const state = stateFor(id);
-      state.saved = {
-        version: 1,
-        url: '',
-        sensitive: true,
-        active: false,
-        profileId,
-        restoreSession: true,
-      };
-      await screens.clearImage(id);
-      await saveState(state);
-    });
-  }
-
-  async function deleteProfile(rawProfileId: string): Promise<void> {
-    const profileId = z.uuid().parse(rawProfileId);
-    await allocate(async () => {
-      const ids = await screens.profileScreens(profileId);
-      for (const id of ids) {
-        const state = browsers.get(id) ?? (await recoverBrowser(id, true));
-        if (state && (state.busy || state.injecting || holding(state)))
-          throw new BrowserLockedError();
-        if (state) await closeBrowser(id);
-      }
-      await rm(resolve(runtimeRoot, 'profiles', profileId), { recursive: true, force: true });
-      for (const id of ids) {
-        await Promise.all([
-          screens.delete(id),
-          rm(resolve(runtimeRoot, 'downloads', id), { recursive: true, force: true }),
-        ]);
-        screenStatuses.delete(id);
-      }
-    });
-  }
-
   async function clear(rawId: string): Promise<void> {
     await remove(threadIdentity(rawId));
   }
@@ -2372,7 +2818,6 @@ export function createAgentBrowserComputer(options: {
   async function remove(id: string): Promise<void> {
     await closeBrowser(id);
     await Promise.all([
-      rm(resolve(runtimeRoot, 'profiles', id), { recursive: true, force: true }),
       rm(resolve(runtimeRoot, 'downloads', id), { recursive: true, force: true }),
       rm(resolve(runtimeRoot, `screen-${id}.capture.png`), { force: true }),
       screens.delete(id),
@@ -2387,13 +2832,12 @@ export function createAgentBrowserComputer(options: {
       [...browsers.values()].every(
         (state) => !state.busy && !state.closing && !state.injecting && !holding(state),
       ),
-    bindProfile: tracked(bindProfile),
-    deleteProfile: tracked(deleteProfile),
     act: tracked(browserAction),
     upload: tracked(upload),
     download: tracked(download),
     screenshot: tracked(getScreenshot),
     control: tracked(control),
+    typedLogin,
     view,
     screenStatus: (id) => screenStatuses.get(threadIdentity(id)) ?? { state: 'unavailable' },
     injectCredentials: tracked(injectCredentials),
@@ -2401,8 +2845,6 @@ export function createAgentBrowserComputer(options: {
     cardDestinations: tracked(cardDestinations),
     checkoutImage: tracked(checkoutImage),
     currentPage: tracked(currentPage),
-    signInMethods: tracked(signInMethods),
-    selectSignInMethod: tracked(selectSignInMethod),
     hold: tracked(hold),
     close: tracked(closeBrowser),
     clear: tracked(clear),
@@ -2410,6 +2852,11 @@ export function createAgentBrowserComputer(options: {
     dispose: async () => {
       disposed = true;
       const results = await Promise.allSettled([...browsers.keys()].map((id) => closeBrowser(id)));
+      owner.watch?.close();
+      if (owner.cdpUrl) await ownerCommand(['close']).catch(() => {});
+      await killOwnerDaemon();
+      await rm(cacheRoot, { recursive: true, force: true }).catch(() => {});
+      await owner.proxy?.dispose();
       if (results.some((result) => result.status === 'rejected'))
         throw new Error('The browser service could not finish closing its sessions.');
     },

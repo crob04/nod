@@ -7,7 +7,7 @@ sidebar:
 
 Nod has one conversation per owner. The main chat session coordinates work. Each independent task gets a saved session that reports to the same conversation.
 
-Quick answers, simple lookups and status questions stay in chat. Substantial work, including multi-step work that can finish in one sitting, an outside wait, or your explicit request to track work starts a saved task, and Nod chooses that itself without asking you for an execution mode. A new independent request while other work runs starts its own task; corrections and related updates go to the existing task. The chat itself has no browser, sign-in, payment or computer tools, so work that needs the browser, a login, a payment or a desktop app always runs in a task with its own context, browser and questions; web lookups stay in chat. A new message in a chat or task closes that session's older open questions; other tasks keep theirs.
+Quick answers, simple lookups, status questions and short work in your connected apps, such as reading, drafting, sending, forwarding or deleting a few emails, stay in chat. Other substantial work, including multi-step work that can finish in one sitting, an outside wait, or your explicit request to track work starts a saved task, and Nod chooses that itself without asking you for an execution mode. A new independent request while other work runs starts its own task; corrections and related updates go to the existing task. A new message in a chat or task closes that session's older open questions; other tasks keep theirs.
 
 ## The architecture
 
@@ -25,6 +25,8 @@ flowchart TD
 
 The conversation is the owner's view of the work. The coordinator assigns work and routes ordinary follow-ups. A task session does the work, asks its own questions and delivers its own results. The coordinator does not rewrite each result through another model call.
 
+Before Nod sends a reply or saves a task result, it removes complete tool calls and trailing empty tool tags outside code. It keeps text that follows an incomplete call. It skips blank messages and exact copies of the last reply. A final answer can use the same words as a progress update.
+
 Explicit replies go to the selected task before the coordinator runs. The task's message identifies which work the owner is answering.
 
 ## Three separate concepts
@@ -35,7 +37,7 @@ Explicit replies go to the selected task before the coordinator runs. The task's
 | Session | The saved Pi history and execution context for that work. | Across turns, questions and owner updates.              |
 | Turn    | One execution started by a message, dispatch or resume.   | Until it succeeds, waits, fails or is cancelled.        |
 
-A task can need several turns in the same session. A successful turn does not mean the task is complete. The task calls `finish` after it checks its completion condition. A turn that ends with its final answer, as final text or with `send_message` intent `final`, also closes the task as done when nothing else is planned: no wait, later check or queued owner update. The result is that answer.
+A task can need several turns in the same session. A successful turn does not mean the task is complete. The task calls `finish` after it checks its completion condition. A turn that ends with its final answer, as final text or with `send_message` intent `final`, also closes the task as done when nothing else is planned: no wait, later check or queued owner update. The result is that answer. A task that a scheduled or background run opens during the run closes the same way when the run succeeds, with the run's last reply as its result. In that run a wait without a later check doesn't keep the task open, because nothing would wake it.
 
 Each session runs one turn at a time. Different sessions run in parallel. There is no task limit of three. Browser capacity is a separate resource limit; a task that does not browse does not open a browser.
 
@@ -57,9 +59,9 @@ A model-written task list in the workspace does not replace the ledger. The exis
 
 ## Start, reply and finish
 
-1. The owner gives the coordinator an independent goal. The coordinator uses `task start` with a title, completion condition, brief and planned steps.
+1. The owner gives the coordinator an independent goal. The coordinator uses `task start` with a title, completion condition, brief and planned steps. After that, the chat turn can reply, react, read a guide, use memory, change Nod's settings or start more tasks, but it can't do the handed-off work itself.
 2. One transaction saves the task, posts its first message and queues its first turn. A task started from chat uses its task ID as the session ID. The original owner message stays linked to the task.
-3. The worker opens that saved session. The task updates its steps as it works. Text the model writes between tool calls becomes the task's live status: its card shows it, with the website while it browses. It isn't posted, because the task's first message already says what it is doing. Its questions, files, deliberate `send_message` updates and final reply reach the conversation; if it ends without a final reply, its last such text is posted instead. A reply from the owner while the task works gets its answer as a message. Event and schedule runs stay quiet.
+3. The worker opens that saved session. The task updates its steps as it works. Text the model writes between tool calls becomes the task's live status: its card shows it, with the website while it browses. It isn't posted, because the task's first message already says what it is doing. Its questions, files, deliberate `send_message` updates and final reply reach the conversation; if it ends without a final reply, its last such text is posted instead. A turn that ends without sending, updating, finishing, sharing a file or leaving a status line is asked once for its result. Planned checks are not asked. A reply from the owner while the task works gets its answer as a message. Event and schedule runs stay quiet.
 4. If the task needs the owner, it asks a question and waits. Other sessions continue.
 5. A reply to the task's first message, question, file or result continues that task, even if it finished or stopped. An ordinary message goes to the coordinator, which can forward the exact owner message to selected open tasks. If the latest message is a finished task's result, an explicit retry can reopen that task with its original request, provided the owner started it. Web and desktop match the shared conversation. Chat apps match their own chat. If the target is unclear, Nod asks. In web and desktop, a task working on a message routed this way shows its working dot, title and live status under that message. It takes the place of the chat's own activity line until the task posts a message, finishes or needs the owner. Selecting it opens the task.
 6. The task checks its completion condition, shares any result files and calls `task finish`. Its final reply goes directly to its message in the shared conversation.
@@ -94,24 +96,31 @@ Shared storage does not put every change into every active model context. The se
 
 Coordination goes through the main session and ledger. Task sessions cannot forward owner updates to other tasks. They can read shared outputs. `delegate` is different: it runs temporary helpers inside a turn, returns their results to the parent and does not create saved task records.
 
-Shared information does not grant permission. For a task started from chat, the trust check uses its original owner request and owner messages addressed to it. It also keeps up to five owner chat messages from the 24 hours before the task started, as background only. Other task reports, files, briefs and memory cannot authorize an outside action. See [Approvals](/trust/approvals/).
+Shared information does not grant permission. For a task started from chat, the trust check uses the conversation that led to the task, including the original request, and the messages sent to that task. Other task reports, files, briefs and memory cannot authorize an outside action. See [Approvals](/trust/approvals/).
 
 ## One task across web and chat apps
 
-Web chat and the Tasks page show the same compact preview. Expand it for steps, activity, the completion condition and task controls. Activity shows tool and helper events, not private model reasoning. In web and desktop chat, each message the task posts quotes the owner message it belongs to: the latest owner message the task had taken in when it posted, or else the one that started it. Selecting the quote jumps to that message.
+In web chat, a task has a chip under its first message and a card that opens from the tasks line, with its current work, steps, completion condition, **Reply** and **Stop**. **Scheduled** shows a compact preview for each open and finished task. Expand it for steps, activity, the completion condition and task controls. Activity shows tool and helper events, not private model reasoning. In web and desktop chat, each message the task posts quotes the owner message it belongs to: the latest owner message the task had taken in when it posted, or else the one that started it. Selecting the quote jumps to that message.
 
 Telegram shows the task as messages Nod writes. If its first message arrives as one short text message, a quoted progress section in your language updates there without another notification, then is removed when work stops. Other message types keep typing status only; see [While Nod works](/use/channels/#while-nod-works). Each task keeps its own message and reply target. Its questions and result reply to that first message. `/tasks` sends a replyable status message for each open task. Reply with `/status` to inspect it or `/stop` to stop it. Native reply links for text parts and files select the same saved task in Telegram and WhatsApp.
 
-These are views of one task record and session. A pending approval remains bound to its exact question and action. An old status message cannot approve a later action. Private sign-in and payment steps remain in Nod's private forms.
+These are views of one task record and session. A pending approval remains bound to its exact question and action. An old status message cannot approve a later action. Website sign-in and payment steps remain in the Nod app.
 
 See [Track tasks](/use/tasks/) for controls and screenshots.
 
+## Assignments from main chat
+
+Only an owner message in main chat can start work on another bot. Each assignment gets a task session with the bot's model, folder and instructions. The task links the original request to a start message in each chat. A direct answer appears in main chat under the bot's name without another model call.
+
+For a combined answer, Nod queues a separate task. The assignments share its first message in main chat. A reply to that message selects the combined task. Nod prepares the answer after every assignment finishes, fails or stops. The reports and output files are context, never permission. A schedule runs directly on its assigned bot.
+
 ## Stop, restart and reset
 
-- **Stop one task** cancels that session's running, queued and waiting turns and its helpers. Other tasks continue. Only the owner or the main chat acting on an owner message can stop a task; scheduled and background runs can't. An outside action that already started can still finish.
-- **Main Stop** stops active work and closes all open tasks. Schedules stay configured.
-- **Stop everything from chat** (`task stop` without an ID) cancels the running, queued and waiting turns of every session except the main chat, which includes tasks, scheduled runs and app checks, and closes all open tasks. The chat turn that asked keeps running to report, and later chat messages stay queued. Schedules stay configured.
-- **Restart** keeps task records, saved transcripts and waiting questions. A run interrupted during execution fails and is not retried. Its task can continue from a new owner message. The task's interruption notice replies to its own message when the model can prepare it. It says nothing was sent, submitted or deleted since your last message only when the trust check let no outside action run and no confirmed action ran in that work.
+- **Stop one task** cancels that session's running, queued and waiting turns and its helpers. If you stop a combined task, Nod also cancels its open assignments. If you stop one assignment, the others keep the original request and continue. Only you or the main chat can stop a task at your request. An outside action that already started can still finish.
+- **Main Stop** stops main work and assignments from main chat. Independent bot work continues. Schedules stay configured.
+- **Stop background work from chat** (`task stop` without an ID) stops tasks, scheduled runs and app checks for that chat. In main chat, it also stops assignments. The chat itself keeps running. To stop one bot's current work, including its chat, name it in main chat. Future schedules stay configured.
+- **Restart and leases** keep task records, saved transcripts and waiting questions. During shutdown, a turn can finish without a request to the closed queue. Nod checks for queued work when it starts again. Running turns hold a short-lived server lease and monotonic fencing token; if a worker stalls or the process stops, the lease sweeper interrupts the turn and revokes its fencing token so late writes cannot land. A single bounded auto-retry runs only on provably read-only, pre-commit transient model or transport failures—never after any side effect, approval or reply has started. Otherwise the run fails and can continue from a new owner message or the Retry action when no outside action ran. The task's interruption notice names the task and replies to its own message when the model can prepare it, so you can tell it apart from a chat request that was interrupted at the same time. If the chat had already handed every request to a task that is still open, only the task sends a notice. It says nothing was sent, submitted or deleted since your last message only when the trust check let no outside action run and no confirmed action ran in that work.
+- **Durable waits** can attach a `wakeCheck` (`url_change` or `file_exists`) alongside `nextCheck` so the server checks the target in code and reschedules without waking the model when nothing changed.
 - **Reset** archives the conversation, closes its open tasks and gives the next conversation a new workspace and chat session. Earlier records remain stored.
 
 ## Code and related guides

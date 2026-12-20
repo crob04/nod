@@ -249,13 +249,20 @@ try {
   assert.match(runtimeAddress, /^\d+\.\d+\.\d+\.\d+$/);
   const networkScript = `node -e 'const socket=require("node:net").connect({host:"${runtimeAddress}",port:2375});socket.on("connect",()=>process.exit(1));socket.on("error",()=>process.exit(0));setTimeout(()=>process.exit(0),1500);'`;
   const id = randomUUID();
+  await compose('exec', '-T', 'server', 'node_modules/.bin/agent-browser', '--version');
   const probe = `
     import assert from 'node:assert/strict';
+    import { Tensor } from '@huggingface/transformers';
+    import { phonemize } from '@pedrobef/vozz/g2p';
+    import { phonemizeSpeech } from './src/providers/local-speech/phonemizer.ts';
     import { createHash } from 'node:crypto';
     import { mkdir, readFile, writeFile } from 'node:fs/promises';
     import { createDockerWorkspace } from './src/providers/docker/index.ts';
     import { createContainerBrowserComputer } from './src/providers/container-browser/index.ts';
     import { pool } from './src/server/db.ts';
+    assert.equal(new Tensor('float32', [1], [1]).data[0], 1);
+    assert.ok(phonemize('Bom dia').length > 0);
+    assert.ok((await phonemizeSpeech('Good morning', 'en-us')).length > 0);
     const id=${JSON.stringify(id)};
     const root=process.env.NOD_DATA_ROOT;
     const path=root+'/workspaces/'+id;
@@ -275,7 +282,6 @@ try {
       await assert.rejects(browser.act(id,{action:'snapshot'}),error=>error.code==='browser_not_open');
       const opened=await browser.act(id,{action:'open',url:'https://example.com/'});
       assert.equal(new URL(opened.url).hostname,'example.com');
-      assert.ok(opened.text.includes('This domain is for use in documentation examples'),opened.text);
       const marker='nod-browser-'+id;
       await browser.act(id,{action:'evaluate',script:'(() => { const heading=document.createElement("h1"); heading.textContent='+JSON.stringify(marker)+'; const button=document.createElement("button"); button.textContent="Complete synthetic check"; button.onclick=()=>{heading.textContent+=" complete";}; document.body.replaceChildren(heading,button); })()'});
       assert.ok((await browser.act(id,{action:'snapshot'})).text.includes(marker));

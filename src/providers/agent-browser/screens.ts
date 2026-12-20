@@ -12,9 +12,8 @@ const storedScreen = z.object({
   sensitive: z.boolean(),
   active: z.boolean(),
   navigationFailed: z.boolean().optional(),
-  restoreSession: z.boolean().optional(),
+  fenced: z.boolean().optional(),
   scripted: z.boolean().optional(),
-  profileId: z.uuid().optional(),
   resumeUrl: z.string().optional(),
   capturedAt: z.iso.datetime().optional(),
   timeZone: z.string().max(100).optional(),
@@ -29,19 +28,6 @@ export function createScreenStore(root: string) {
     path,
     async clearImage(id: string) {
       await rm(path(id), { force: true });
-    },
-    async profileScreens(profileId: string) {
-      const files = await readdir(root).catch((error: NodeJS.ErrnoException) => {
-        if (error.code === 'ENOENT') return [];
-        throw error;
-      });
-      const ids = files
-        .map((file) => /^screen-([A-Za-z0-9_-]{1,100})\.json$/.exec(file)?.[1])
-        .filter((id): id is string => Boolean(id));
-      const matches = await Promise.all(
-        ids.map(async (id) => ((await this.load(id))?.profileId === profileId ? id : null)),
-      );
-      return matches.filter((id): id is string => Boolean(id));
     },
     async delete(id: string) {
       await Promise.all([rm(path(id), { force: true }), rm(metadata(id), { force: true })]);
@@ -119,6 +105,39 @@ function interceptedClick(command: Record<string, unknown>, error: unknown): boo
   );
 }
 
+const networkErrors = new Set([
+  'ERR_NAME_NOT_RESOLVED',
+  'ERR_INTERNET_DISCONNECTED',
+  'ERR_NETWORK_CHANGED',
+  'ERR_ADDRESS_UNREACHABLE',
+  'ERR_CONNECTION_REFUSED',
+  'ERR_CONNECTION_RESET',
+  'ERR_CONNECTION_CLOSED',
+  'ERR_CONNECTION_TIMED_OUT',
+  'ERR_TIMED_OUT',
+  'ERR_PROXY_CONNECTION_FAILED',
+  'ERR_TUNNEL_CONNECTION_FAILED',
+  'ERR_CERT_AUTHORITY_INVALID',
+  'ERR_CERT_COMMON_NAME_INVALID',
+  'ERR_CERT_DATE_INVALID',
+  'ERR_SSL_PROTOCOL_ERROR',
+  'ERR_HTTP_RESPONSE_CODE_FAILURE',
+  'ERR_TOO_MANY_REDIRECTS',
+  'ERR_ABORTED',
+]);
+
+export function navigationError(reason: unknown) {
+  if (typeof reason !== 'string') return;
+  if (/^(?:Operation|Navigation|CDP command\b.*) timed out\b/i.test(reason))
+    return new BrowserActionError('browser_navigation_failed', 'Navigation timed out.');
+  const code = /^Navigation failed: net::(ERR_[A-Z0-9_]+)/.exec(reason)?.[1];
+  if (code)
+    return new BrowserActionError(
+      'browser_navigation_failed',
+      networkErrors.has(code) ? 'net::' + code : undefined,
+    );
+}
+
 export function daemonDeadline(command: Record<string, unknown>) {
   const operation = Number(command.timeout);
   return Math.max(60_000, (Number.isFinite(operation) ? operation : 0) + 30_000);
@@ -169,12 +188,10 @@ export function existingDaemonCommand(
         if (response.success === false) {
           if (interceptedClick(command, response.error))
             return stop(new BrowserActionError('browser_click_intercepted'));
-          if (
-            command.action === 'navigate' &&
-            typeof response.error === 'string' &&
-            /^Navigation failed: net::ERR_[A-Z_]+/.test(response.error)
-          )
-            return stop(new BrowserActionError('browser_navigation_failed'));
+          if (command.action === 'navigate') {
+            const error = navigationError(response.error);
+            if (error) return stop(error);
+          }
           return stop(
             new DaemonCommandError(typeof response.error === 'string' ? response.error : undefined),
           );

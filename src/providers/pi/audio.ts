@@ -26,6 +26,12 @@ export function readsNativeAudio(model: { provider: string; id: string; api: str
   );
 }
 
+export function hasNativeAudio(context: Context) {
+  return context.messages.some(
+    (message) => message.role === 'user' && Boolean((message as AudioMessage)[filesKey]),
+  );
+}
+
 export function audioMessage(text: string, images: AgentImage[], audio: AgentAudioInput) {
   const details = detailsSchema.parse({ id: randomUUID(), recordedAt: Date.now(), ...audio });
   return {
@@ -67,7 +73,7 @@ export function audioEntries(manager: SessionManager) {
 
 export function audioContext(manager: SessionManager, native: boolean) {
   return (pi: ExtensionAPI) => {
-    pi.on('context', ({ messages }) => {
+    pi.on('context_with_system', ({ messages }) => {
       const entries = audioEntries(manager);
       const active = new Set(entries.map((entry) => entry.id));
       const replaced = new Set(
@@ -138,8 +144,9 @@ export function audioContext(manager: SessionManager, native: boolean) {
               }`,
             }))
         : [];
+      if (restored.length) messages.splice(messages[0]?.role === 'system' ? 1 : 0, 0, ...restored);
       return {
-        messages: [...restored, ...messages].map((message) => {
+        messages: messages.map((message) => {
           const value = details(message);
           if (!value) return message;
           const include = native && retained.has(value.id);

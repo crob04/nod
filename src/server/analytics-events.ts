@@ -1,5 +1,8 @@
 import { z } from 'zod';
+import { scheduleDefaultKeys } from '../shared/morning-brief.ts';
 import { modelProviders } from '../shared/models.ts';
+import { botOpenSources } from '../shared/bots.ts';
+import { toolFailureReasons } from '../ports/agent.ts';
 
 export const analyticsVersion = z
   .string()
@@ -41,14 +44,16 @@ export const analyticsTool = z.enum([
   'apps',
   'ask_user',
   'browser',
-  'browser_session',
+  'browser_run',
+  'chrome',
   'computer',
   'create_audio',
   'delegate',
   'files',
   'flights',
   'manage_apps',
-  'manage_personal_context',
+  'memory',
+  'nod',
   'pay',
   'react_to_message',
   'send_message',
@@ -69,7 +74,85 @@ export const analyticsMemoryOperation = z.enum([
   'skill',
   'brief',
 ]);
+export const skillRefusals = [
+  'invalid_link',
+  'link_not_sent',
+  'fetch_unavailable',
+  'fetch_failed',
+  'empty',
+  'missing_name',
+  'missing_description',
+  'no_steps',
+  'too_long',
+  'unsupported_text',
+  'secret',
+  'hidden_order',
+  'name_taken',
+  'already_added',
+  'limit_reached',
+  'changed_during_review',
+  'draft_expired',
+  'not_found',
+  'up_to_date',
+  'source_gone',
+  'no_source',
+  'renamed',
+  'owner_edited',
+  'memory_off',
+  'nothing_reusable',
+  'prepare_failed',
+] as const;
+export type SkillRefusal = (typeof skillRefusals)[number];
+const skillType = z.enum(['learned', 'added']);
+const skillSource = z.enum(['paste', 'file', 'link', 'chat', 'nod']);
+const skillChat = z.enum(['nod', 'bot']);
+const botActor = z.enum(['user', 'agent']);
+const botSetup = {
+  job: z.boolean(),
+  instructions: z.enum(['none', 'short', 'long']),
+};
 const analyticsModel = z.string().regex(/^[a-z0-9][a-z0-9._:/-]{0,119}$/);
+export const modelSignInReasons = [
+  'callback_server_failed',
+  'claude_cli_missing',
+  'claude_cli_outdated',
+  'claude_logged_out',
+  'claude_login_incomplete',
+  'claude_metered_login',
+  'timeout',
+] as const;
+const modelCost = z.number().nonnegative().max(1_000_000);
+const seconds = z
+  .number()
+  .nonnegative()
+  .max(Number.MAX_SAFE_INTEGER / 1000);
+const modelRequestKind = z.enum([
+  'chat',
+  'task',
+  'observer',
+  'helper',
+  'compaction',
+  'cache_warm',
+  'auxiliary',
+  'memory',
+  'review',
+  'tasks',
+  'task_classification',
+  'unclassified',
+]);
+const modelRequest = z.object({
+  purpose: z.enum(['agent', 'memory', 'review', 'tasks', 'task_classification']),
+  memory_operation: analyticsMemoryOperation.optional(),
+  request_kind: modelRequestKind.optional(),
+  attempt: z.number().int().min(1).max(4).optional(),
+  outcome: z.enum(['succeeded', 'failed', 'cancelled']),
+  pricing: z.enum(['api', 'plan_estimate', 'unavailable']),
+});
+const memoryRequest = [
+  ({ purpose, memory_operation }: { purpose: string; memory_operation?: string }) =>
+    memory_operation === undefined || purpose === 'memory',
+  { message: 'Memory operations require a memory request.', path: ['memory_operation'] },
+] satisfies [unknown, unknown];
 const modelConnectionProperties = z.object({
   provider: z.enum(modelProviders),
   method: z.enum(['api_key', 'subscription', 'oauth']),
@@ -80,10 +163,41 @@ const turnProperties = z.object({
   background: z.boolean(),
   work_type: z.enum(['immediate', 'scheduled', 'background']),
   owner_requested: z.boolean(),
+  chat: skillChat.optional(),
   provider: analyticsModelProvider.optional(),
   model: analyticsModel.optional(),
   task_taxonomy_version: z.literal(1).optional(),
 });
+const turnOutcome = z.enum([
+  'succeeded',
+  'waiting_credentials',
+  'waiting_user',
+  'failed',
+  'cancelled',
+  'interrupted',
+  'retried',
+  'skipped',
+]);
+const turnResult = z.enum([
+  'reply',
+  'task_started',
+  'needs_owner',
+  'no_reply',
+  'failed',
+  'cancelled',
+  'interrupted',
+  'retried',
+  'skipped',
+]);
+const turnWaitingReason = z.enum(['question', 'approval', 'credentials']);
+const turnFailureReason = z.enum([
+  'spending_limit',
+  'preparation_limit',
+  'model',
+  'offline',
+  'connection_service',
+  'unknown',
+]);
 export const analyticsEvent = z.discriminatedUnion('event', [
   z
     .object({
@@ -106,7 +220,24 @@ export const analyticsEvent = z.discriminatedUnion('event', [
   z
     .object({
       event: z.literal('model_setup_completed'),
-      properties: z.object({ provider: analyticsModelProvider, model: analyticsModel }).strict(),
+      properties: z
+        .object({
+          provider: analyticsModelProvider,
+          model: analyticsModel,
+          check_failed: z.boolean().optional(),
+        })
+        .strict(),
+    })
+    .strict(),
+  z
+    .object({
+      event: z.literal('model_check_failed'),
+      properties: z
+        .object({
+          provider: analyticsModelProvider,
+          alternative_offered: z.boolean(),
+        })
+        .strict(),
     })
     .strict(),
   z
@@ -141,6 +272,12 @@ export const analyticsEvent = z.discriminatedUnion('event', [
               'chart',
               'apps',
               'diagram',
+              'items',
+              'schedule',
+              'facts',
+              'compare',
+              'draft',
+              'pass',
             ]),
             count: z.literal(1),
           })
@@ -173,6 +310,26 @@ export const analyticsEvent = z.discriminatedUnion('event', [
   z.object({ event: z.literal('conversation_reset') }).strict(),
   z.object({ event: z.literal('chat_stopped') }).strict(),
   z.object({ event: z.literal('task_stopped') }).strict(),
+  z
+    .object({
+      event: z.literal('bot_created'),
+      properties: z
+        .object({ source: z.enum([...botOpenSources, 'chat']).optional(), ...botSetup })
+        .strict(),
+    })
+    .strict(),
+  z
+    .object({
+      event: z.literal('bot_deleted'),
+      properties: z
+        .object({
+          actor: botActor,
+          age: z.enum(['under_hour', 'under_day', 'under_week', 'week_or_more']),
+          turns: z.enum(['none', 'one_to_two', 'three_to_nine', 'ten_or_more']),
+        })
+        .strict(),
+    })
+    .strict(),
   z
     .object({
       event: z.literal('task_finished'),
@@ -213,30 +370,40 @@ export const analyticsEvent = z.discriminatedUnion('event', [
       event: z.literal('turn_completed'),
       properties: turnProperties
         .extend({
-          outcome: z.enum([
-            'succeeded',
-            'waiting_credentials',
-            'waiting_user',
-            'failed',
-            'cancelled',
-            'interrupted',
-            'skipped',
-          ]),
+          outcome: turnOutcome,
           duration_ms: duration,
           queue_duration_ms: duration.optional(),
-          result: z
+          schedule_default: z.enum(scheduleDefaultKeys).optional(),
+          result: turnResult.optional(),
+          waiting_reason: turnWaitingReason.optional(),
+          failure_reason: turnFailureReason.optional(),
+          failure_class: z
             .enum([
-              'reply',
-              'needs_owner',
-              'no_reply',
-              'failed',
-              'cancelled',
-              'interrupted',
-              'skipped',
+              ...serviceFailureReason.exclude(['cancelled']).options,
+              'tools_unsupported',
+              'quota_exhausted',
+              'context_too_large',
+              'output_limit',
+              'invalid_tool_calls',
             ])
             .optional(),
-          waiting_reason: z.enum(['question', 'approval', 'credentials']).optional(),
-          failure_reason: z.enum(['spending_limit', 'model', 'unknown']).optional(),
+          provider_status: z.number().int().min(100).max(599).optional(),
+        })
+        .strict(),
+    })
+    .strict(),
+  z
+    .object({
+      event: z.literal('$ai_trace'),
+      properties: z
+        .object({
+          $ai_span_name: turnProperties.shape.source,
+          $ai_latency: seconds,
+          $ai_is_error: z.boolean(),
+          outcome: turnOutcome,
+          result: turnResult.optional(),
+          waiting_reason: turnWaitingReason.optional(),
+          failure_reason: turnFailureReason.optional(),
         })
         .strict(),
     })
@@ -282,7 +449,6 @@ export const analyticsEvent = z.discriminatedUnion('event', [
             'model_selection',
             'model_effort',
             'model_route_schedule',
-            'model_route_background',
             'schedule_model',
             'task_model',
           ]),
@@ -323,7 +489,8 @@ export const analyticsEvent = z.discriminatedUnion('event', [
           operation: z.enum(['create', 'update', 'delete']),
           schedule_kind: z.enum(['once', 'recurring']).optional(),
           cadence: z.enum(['once', 'hourly', 'daily', 'weekly', 'monthly', 'custom']).optional(),
-          actor: z.enum(['user', 'agent']).optional(),
+          actor: z.enum(['user', 'agent', 'system']).optional(),
+          default_key: z.enum(scheduleDefaultKeys).optional(),
         })
         .strict(),
     })
@@ -396,6 +563,36 @@ export const analyticsEvent = z.discriminatedUnion('event', [
     .strict(),
   z
     .object({
+      event: z.literal('onboarding_offer_sent'),
+      properties: z
+        .object({
+          kind: z.enum(['immediate', 'ongoing']),
+          trigger: z.enum(['quiet', 'connected']),
+          source: z.enum(['conversation', 'ideas']),
+        })
+        .strict(),
+    })
+    .strict(),
+  z
+    .object({
+      event: z.literal('onboarding_offer_answered'),
+      properties: z.object({ started: z.boolean() }).strict(),
+    })
+    .strict(),
+  z
+    .object({
+      event: z.literal('runtime_active'),
+      properties: z.object({ started_today: z.boolean() }).strict(),
+    })
+    .strict(),
+  z
+    .object({
+      event: z.literal('runtime_stopped'),
+      properties: z.object({ uptime: z.enum(['under_1h', 'under_1d', 'over_1d']) }).strict(),
+    })
+    .strict(),
+  z
+    .object({
       event: z.literal('vault_imported'),
       properties: z
         .object({
@@ -422,8 +619,62 @@ export const analyticsEvent = z.discriminatedUnion('event', [
       properties: z
         .object({
           kind: z.enum(['note', 'skill']),
-          operation: z.enum(['save', 'forget', 'archive', 'clear']),
+          operation: z.enum(['create', 'save', 'forget', 'archive', 'clear']),
           actor: z.enum(['owner', 'agent', 'background']),
+          skill_type: skillType.optional(),
+          skill_source: skillSource.optional(),
+          skill_change: z.enum(['new', 'update']).optional(),
+          chat: skillChat.optional(),
+        })
+        .strict()
+        .refine(
+          ({ kind, skill_type, skill_source, skill_change, chat }) =>
+            (kind === 'skill' || skill_type === undefined) &&
+            (skill_type === 'added' || skill_source === undefined) &&
+            (skill_type === 'learned' || (skill_change === undefined && chat === undefined)),
+          {
+            message:
+              'Only a skill has a type, only an added skill has a source, and only a learned skill has a change and a chat.',
+          },
+        ),
+    })
+    .strict(),
+  z
+    .object({
+      event: z.literal('skill_read'),
+      properties: z.object({ skill_type: skillType, chat: skillChat }).strict(),
+    })
+    .strict(),
+  z
+    .object({
+      event: z.literal('skill_refused'),
+      properties: z
+        .object({
+          skill_type: skillType,
+          actor: z.enum(['owner', 'agent', 'background']),
+          reason: z.enum(skillRefusals),
+        })
+        .strict(),
+    })
+    .strict(),
+  z
+    .object({
+      event: z.literal('skill_update_checked'),
+      properties: z
+        .object({
+          actor: z.enum(['owner', 'agent']),
+          outcome: z.enum([
+            'changed',
+            'up_to_date',
+            'source_gone',
+            'no_source',
+            'renamed',
+            'not_found',
+            'fetch_failed',
+            'refused',
+            'failed',
+          ]),
+          skill_source: skillSource.optional(),
         })
         .strict(),
     })
@@ -435,7 +686,29 @@ export const analyticsEvent = z.discriminatedUnion('event', [
         .object({
           tool: analyticsTool,
           outcome: z.enum(['succeeded', 'failed', 'cancelled']),
+          failure_reason: z.enum(toolFailureReasons).optional(),
           duration_ms: duration,
+          subagent: z.boolean(),
+        })
+        .strict()
+        .refine(
+          ({ outcome, failure_reason }) => failure_reason === undefined || outcome === 'failed',
+          {
+            message: 'Only a failed tool call has a failure reason.',
+            path: ['failure_reason'],
+          },
+        ),
+    })
+    .strict(),
+  z
+    .object({
+      event: z.literal('$ai_span'),
+      properties: z
+        .object({
+          $ai_span_name: analyticsTool,
+          $ai_latency: seconds,
+          $ai_is_error: z.boolean(),
+          outcome: z.enum(['succeeded', 'failed', 'cancelled']),
           subagent: z.boolean(),
         })
         .strict(),
@@ -456,52 +729,52 @@ export const analyticsEvent = z.discriminatedUnion('event', [
   z
     .object({
       event: z.literal('model_used'),
-      properties: z
-        .object({
+      properties: modelRequest
+        .extend({
           provider: analyticsModelProvider,
           model: analyticsModel.optional(),
-          purpose: z.enum(['agent', 'memory', 'review', 'tasks', 'task_classification']),
-          memory_operation: analyticsMemoryOperation.optional(),
-          request_kind: z
-            .enum([
-              'chat',
-              'task',
-              'observer',
-              'helper',
-              'compaction',
-              'cache_warm',
-              'auxiliary',
-              'memory',
-              'review',
-              'tasks',
-              'task_classification',
-              'unclassified',
-            ])
-            .optional(),
-          attempt: z.number().int().min(1).max(4).optional(),
-          outcome: z.enum(['succeeded', 'failed', 'cancelled']),
           input_tokens: duration,
           output_tokens: duration,
           cached_input_tokens: duration.optional(),
-          cost_usd: z.number().nonnegative().max(1_000_000).optional(),
-          pricing: z.enum(['api', 'plan_estimate', 'unavailable']),
+          cost_usd: modelCost.optional(),
           duration_ms: duration.optional(),
         })
         .strict()
-        .refine(
-          ({ purpose, memory_operation }) => memory_operation === undefined || purpose === 'memory',
-          {
-            message: 'Memory operations require a memory request.',
-            path: ['memory_operation'],
-          },
-        ),
+        .refine(...memoryRequest),
+    })
+    .strict(),
+  z
+    .object({
+      event: z.literal('$ai_generation'),
+      properties: modelRequest
+        .extend({
+          request_kind: modelRequestKind,
+          $ai_provider: analyticsModelProvider,
+          $ai_model: analyticsModel.optional(),
+          $ai_span_name: modelRequestKind,
+          $ai_input_tokens: duration,
+          $ai_output_tokens: duration,
+          $ai_cache_read_input_tokens: duration.optional(),
+          $ai_cache_creation_input_tokens: duration.optional(),
+          $ai_cache_reporting_exclusive: z.literal(true),
+          $ai_latency: seconds.optional(),
+          $ai_is_error: z.boolean(),
+          $ai_total_cost_usd: modelCost,
+          $ai_cost_passthrough: z.literal(true),
+        })
+        .strict()
+        .refine(...memoryRequest),
     })
     .strict(),
   z
     .object({
       event: z.literal('model_connection_changed'),
       properties: modelConnectionProperties
-        .extend({ status: z.enum(['connected', 'disconnected', 'failed']) })
+        .extend({
+          status: z.enum(['connected', 'disconnected', 'failed']),
+          reason: z.enum([...modelSignInReasons, 'other']).optional(),
+          phase: z.enum(['start', 'waiting', 'completing']).optional(),
+        })
         .strict(),
     })
     .strict(),
@@ -542,6 +815,20 @@ export const analyticsEvent = z.discriminatedUnion('event', [
             'failed',
             'uncertain',
           ]),
+        })
+        .strict(),
+    })
+    .strict(),
+  z
+    .object({
+      event: z.literal('team_bots_notify_requested'),
+      properties: z
+        .object({
+          connected_app_count: z.number().int().nonnegative().max(10_000).optional(),
+          schedule_count: z.number().int().nonnegative().max(10_000).optional(),
+          completed_task_count: z.number().int().nonnegative().max(100_000).optional(),
+          connected_channel_count: z.number().int().nonnegative().max(100).optional(),
+          active_days_bucket: z.enum(['0', '1-2', '3-6', '7-13', '14+']).optional(),
         })
         .strict(),
     })

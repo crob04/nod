@@ -2,8 +2,8 @@ import { useEffect, useRef, useState, type RefObject } from 'react';
 import { FileText, Minus, Plus } from './icons';
 import type { PDFDocumentProxy, PDFPageProxy, RenderTask } from 'pdfjs-dist';
 import { localPreviewUrl, ownedArtifactUrl } from '../lib/attachment-url';
-import { Button } from './ui';
-import { PreviewLoading } from './attachment-data';
+import { Button, Toggle, ToggleGroup } from './ui';
+import { PreviewLoading } from './attachment-status';
 
 export type PreviewPdfDocument = Pick<PDFDocumentProxy, 'numPages' | 'getPage'>;
 export type PreviewPdfLoading = {
@@ -221,21 +221,27 @@ export default function PdfPreview({
   useEffect(() => {
     const element = scroll.current;
     if (!element) return;
+    let frame = 0;
     const resize = () => {
-      if (element.clientWidth && element.clientHeight)
+      const { clientWidth: width, clientHeight: height } = element;
+      if (width && height) {
         setSize((current) =>
-          current.width === element.clientWidth && current.height === element.clientHeight
-            ? current
-            : { width: element.clientWidth, height: element.clientHeight },
+          current.width === width && current.height === height ? current : { width, height },
         );
+      }
+    };
+    const schedule = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(resize);
     };
     resize();
-    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(resize);
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(schedule);
     observer?.observe(element);
-    window.addEventListener('resize', resize);
+    if (!observer) window.addEventListener('resize', schedule);
     return () => {
       observer?.disconnect();
-      window.removeEventListener('resize', resize);
+      window.removeEventListener('resize', schedule);
+      cancelAnimationFrame(frame);
     };
   }, [document, failed]);
   const fail = useRef(() => setFailed(true)).current;
@@ -280,22 +286,19 @@ export default function PdfPreview({
             </div>
           </div>
           <div className="artifact-zoom" role="group" aria-label="PDF view">
-            <Button
-              variant="ghost"
-              size="sm"
-              aria-pressed={fit === 'page' && zoom === 1}
-              onClick={() => fitTo('page')}
+            <ToggleGroup
+              className="artifact-zoom-fit"
+              aria-label="Fit"
+              value={zoom === 1 ? [fit] : []}
+              onValueChange={([value]) => fitTo(value ?? fit)}
             >
-              Fit page
-            </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              aria-pressed={fit === 'width' && zoom === 1}
-              onClick={() => fitTo('width')}
-            >
-              Fit width
-            </Button>
+              <Toggle value="page" render={<Button variant="ghost" size="sm" />}>
+                Fit page
+              </Toggle>
+              <Toggle value="width" render={<Button variant="ghost" size="sm" />}>
+                Fit width
+              </Toggle>
+            </ToggleGroup>
             <span className="artifact-zoom-divider" aria-hidden="true" />
             <Button
               variant="ghost"

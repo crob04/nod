@@ -61,6 +61,9 @@ export default defineConfig({
   site,
   base: prefix || '/',
   trailingSlash: 'always',
+  redirects: {
+    '/trust/browser-sessions/': withBase('/use/browser/#one-browser-a-tab-for-each-job'),
+  },
   devToolbar: { enabled: false },
   markdown: {
     processor: satteri({
@@ -69,10 +72,25 @@ export default defineConfig({
       features: { smartPunctuation: false },
     }),
   },
-  vite: { server: { fs: { allow: ['.', '../public/fonts', '../public/logos', '../src/apps'] } } },
+  vite: {
+    worker: { format: 'es' },
+    server: {
+      fs: {
+        allow: [
+          '.',
+          '../public/fonts',
+          '../public/logos',
+          '../src/apps',
+          '../src/web/theme.css',
+          '../src/web/lib/clay',
+          '../src/web/components/icon-drawings.ts',
+        ],
+      },
+    },
+  },
   integrations: [
     sitemap({
-      filter: (page) => !/\/docs\/(next|open)\/$/.test(page),
+      filter: (page) => !/\/docs\/(next|open|previews)\/$/.test(page),
       customPages: [`${site}/`],
     }),
     mermaid({
@@ -80,7 +98,7 @@ export default defineConfig({
       autoTheme: false,
       enableLog: false,
       mermaidConfig: {
-        fontFamily: "'Geist', system-ui, sans-serif",
+        fontFamily: "-apple-system, BlinkMacSystemFont, 'Inter Variable', system-ui, sans-serif",
         themeVariables: { fontSize: '15px' },
         flowchart: { curve: 'basis', padding: 10, nodeSpacing: 28, rankSpacing: 32 },
         sequence: {
@@ -97,7 +115,7 @@ export default defineConfig({
       description:
         'Nod is an open source personal agent with its own computer. Learn how to install it, use it, and how it keeps your accounts and actions under your control.',
       logo: { light: './src/assets/nod-light.svg', dark: './src/assets/nod-dark.svg' },
-      favicon: '/favicon.svg',
+      favicon: '/favicon.png',
       head: [{ tag: 'script', content: gtmSnippet }],
       social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/n8n-io/nod' }],
       editLink: { baseUrl: 'https://github.com/n8n-io/nod/edit/main/docs/' },
@@ -111,6 +129,7 @@ export default defineConfig({
         section('Connect', 'connect'),
         section('How Nod works', 'how-it-works'),
         section('Deploy and operate', 'deploy'),
+        section('Windows development', 'windows'),
         section('Contribute', 'contribute'),
       ],
       plugins: [

@@ -26,6 +26,7 @@ export interface ModelState {
   selection: ModelSelection | null;
   selectionSet: boolean;
   routes: ModelRoutes;
+  backups: ModelSelection[];
   hostId: string;
 }
 
@@ -69,16 +70,19 @@ export function createDatabaseModelStore(options: {
         selection: ModelSelection | null;
         selection_set: boolean;
         routes: ModelRoutes | null;
+        backups: ModelSelection[] | null;
         host_id: string;
-      }>('SELECT selection,selection_set,routes,host_id FROM model_settings WHERE owner_id=$1', [
-        ownerId,
-      ])
+      }>(
+        'SELECT selection,selection_set,routes,backups,host_id FROM model_settings WHERE owner_id=$1',
+        [ownerId],
+      )
     ).rows[0];
     return {
       connections,
       selection: settings?.selection ?? null,
       selectionSet: settings?.selection_set ?? false,
       routes: settings?.routes ?? {},
+      backups: settings?.backups ?? [],
       hostId: settings.host_id,
     };
   }
@@ -94,11 +98,22 @@ export function createDatabaseModelStore(options: {
         ALTER TABLE model_connections ADD COLUMN IF NOT EXISTS request_failures jsonb NOT NULL DEFAULT '{}';
         CREATE TABLE IF NOT EXISTS model_settings(owner_id text PRIMARY KEY,selection jsonb,selection_set boolean NOT NULL DEFAULT false);
         ALTER TABLE model_settings ADD COLUMN IF NOT EXISTS host_id uuid NOT NULL DEFAULT gen_random_uuid();
-        ALTER TABLE model_settings ADD COLUMN IF NOT EXISTS routes jsonb NOT NULL DEFAULT '{}';`);
-      await database.query(
-        'INSERT INTO model_settings(owner_id) VALUES($1) ON CONFLICT DO NOTHING',
-        [ownerId],
-      );
+        ALTER TABLE model_settings ADD COLUMN IF NOT EXISTS routes jsonb NOT NULL DEFAULT '{}';
+        ALTER TABLE model_settings ADD COLUMN IF NOT EXISTS backups jsonb NOT NULL DEFAULT '[]';`);
+      await transaction(async (client) => {
+        await lockKey(client, `models:${ownerId}`);
+        await client.query(
+          'INSERT INTO model_settings(owner_id) VALUES($1) ON CONFLICT DO NOTHING',
+          [ownerId],
+        );
+        await client.query(
+          `UPDATE model_settings SET routes=(routes - 'background') || CASE
+            WHEN coalesce(routes->'schedule','null'::jsonb)='null'::jsonb AND routes->'background'<>'null'::jsonb
+            THEN jsonb_build_object('schedule',routes->'background') ELSE '{}'::jsonb END
+            WHERE owner_id=$1 AND routes ? 'background'`,
+          [ownerId],
+        );
+      }, database);
     },
     read,
     async change<T>(
@@ -160,6 +175,11 @@ export function createDatabaseModelStore(options: {
           await client.query('UPDATE model_settings SET routes=$2 WHERE owner_id=$1', [
             ownerId,
             JSON.stringify(state.routes),
+          ]);
+        if (JSON.stringify(state.backups) !== JSON.stringify(previous.backups))
+          await client.query('UPDATE model_settings SET backups=$2 WHERE owner_id=$1', [
+            ownerId,
+            JSON.stringify(state.backups),
           ]);
         signal?.throwIfAborted();
         return result;

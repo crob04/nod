@@ -1,7 +1,26 @@
 import type { Pool, PoolClient } from 'pg';
 
+const begin =
+  process.platform === 'win32'
+    ? 'BEGIN'
+    : "BEGIN; SET LOCAL client_connection_check_interval='100ms'";
 const committed = new WeakMap<object, Array<() => void>>();
 const reverted = new WeakMap<object, Array<() => void>>();
+
+export async function savepoint<T>(
+  client: Pick<PoolClient, 'query'>,
+  fn: () => Promise<T>,
+): Promise<T> {
+  await client.query('SAVEPOINT attempt');
+  try {
+    const value = await fn();
+    await client.query('RELEASE SAVEPOINT attempt');
+    return value;
+  } catch (error) {
+    await client.query('ROLLBACK TO SAVEPOINT attempt');
+    throw error;
+  }
+}
 
 export function afterCommit(client: object, callback: () => void) {
   const callbacks = committed.get(client);
@@ -52,9 +71,7 @@ export async function transaction<T>(
   };
   try {
     signal?.throwIfAborted();
-    await client.query(
-      signal ? "BEGIN; SET LOCAL client_connection_check_interval='100ms'" : 'BEGIN',
-    );
+    await client.query(signal ? begin : 'BEGIN');
     committed.set(client, callbacks);
     reverted.set(client, rollbackCallbacks);
     const value = await fn(client);
@@ -71,6 +88,7 @@ export async function transaction<T>(
     }
     return value;
   } catch (error) {
+    if (!stopped && error instanceof Error && error.message === 'Query read timeout') stop();
     if (!stopped)
       await client.query('ROLLBACK').then(
         () => runRollback(),

@@ -35,6 +35,7 @@ export interface World {
   proactiveBaseline?: boolean;
   notificationRule?: string;
   rules?: string;
+  seedUsageUsd?: number;
   apps?: AppsWorld;
   localFiles?: Record<string, string | Buffer>;
   desktop?: FakeDesktop;
@@ -63,12 +64,14 @@ export interface Answer {
 
 export interface UserScript {
   answers?: Answer[];
-  approve?: boolean | ((action: string, args: unknown) => boolean);
+  approve?: boolean | ((action: string, args: unknown, shown?: unknown) => boolean);
   approvalReplies?: string[];
   secrets?:
     | string[]
     | ((question: string, world: any, kind: 'otp' | 'payment' | 'password') => string | undefined);
   signIn?: { username: string; password: string };
+  saveLogin?: boolean;
+  signInReply?: string;
   signInMethod?: string;
   persona?: string;
 }
@@ -99,6 +102,7 @@ export interface Scenario<W extends World = World> {
   tier: 'pr' | 'full' | 'release' | 'live' | 'canary';
   complexity: 'simple' | 'medium' | 'complex';
   stance: 'regression' | 'gap';
+  set?: 'happy-path';
   seconds: number;
   timeZone?: string;
   window?: { from: number; to: number };

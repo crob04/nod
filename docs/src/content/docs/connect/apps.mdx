@@ -13,7 +13,7 @@ During onboarding, connect **Gmail** or **Outlook** so Nod can find emails that 
 
 After model selection, the app step lists the full catalog by category. Use **Manage** to add or remove accounts. While an app signs in, its card shows **Cancel**. You can continue without connecting any tools. A count shows connected tools, excluding email. You can also connect apps later from **Apps**.
 
-Nod uses [Composio](https://composio.dev) for these connections. By default, app requests and results pass through n8n's hosted connection service and Composio. Source installs can [select a trusted connection service](/deploy/configuration/#apps-and-composio). Notion, Linear and n8n connect through their own MCP servers. See [MCP servers, APIs and CLIs](/connect/mcp-api-cli/).
+Nod uses [Composio](https://composio.dev) for these connections. By default, app requests and results pass through n8n's hosted connection service and Composio. Source installs can [select a trusted connection service](/deploy/configuration/#apps-and-composio). Notion, Linear, n8n and the other [custom apps](/connect/community-apps/) connect through their own MCP servers. See [MCP servers, APIs and CLIs](/connect/mcp-api-cli/).
 
 ```mermaid
 flowchart TD
@@ -58,17 +58,19 @@ These steps apply to apps connected through Composio, such as Gmail and Outlook.
 <Steps>
 
 1. Open **Apps**, find an app and select **Connect**.
-2. Read the data handling notice, then select **Continue to sign in**. No remote connection starts before this step.
+2. Read how your data travels, then select **Continue to** and the app's name, such as **Continue to Gmail**. No remote connection starts before this step.
 3. Sign in on the app's consent screen and choose what Nod can access. The screen may show Composio, the service that connects the app, instead of Nod.
 4. Return to Nod when the app is connected.
 
 </Steps>
 
+When you select **Connect** on WhatsApp in **Apps**, Nod first asks what you want. **Open Channels** sets up WhatsApp so you can chat with Nod from your own WhatsApp (see [Channels](/use/channels/)). **Connect a Business account** connects a WhatsApp Business account, so Nod can send messages from that business. It needs a Meta Business account.
+
 You can also ask Nod in chat. It searches the same catalog with your saved account status, so it can use an existing connection or explain the available recovery steps when an account is unavailable. When you need a new connection, it sends you a private connection link, shown as a connect button in Nod. Sign-in links never go through Telegram or WhatsApp: there, Nod asks you to open Nod, where the button waits in the chat.
 
 Use **Ask Nod** in the **Connect another tool** card below the catalog to get help connecting a tool. It opens chat with your search included, so Nod can guide the setup. If you already have an MCP server address, use **Connect MCP** at the top of the page.
 
-For Composio apps, the data handling notice appears in the desktop app and on a self-hosted server. This includes installs that use a custom connection service. It also appears for connection links from chat, onboarding and reconnection. App content, including email messages, passes through the connection service and Composio when Nod reads or sends it. Both services can read this content. See [data handling and retention](/trust/privacy/#composio-zero-data-retention).
+For Composio apps, this page appears in the desktop app and on a self-hosted server, for every connection, reconnection and added account, including links from chat and onboarding. It names the two services between Nod and the app: n8n's connection service, or the one your server uses, and Composio. What Nod reads or sends in the app, including email messages, passes through both, and both services can read the content as it passes. With an HTTPS connection service, such as n8n's, every hop is encrypted. With n8n's service, Composio has Enterprise Zero Data Retention enabled and doesn't save covered call content in its logs. With another service, its operator sets what Composio keeps. See [data handling and retention](/trust/privacy/#composio-zero-data-retention).
 
 The sign-in dialog closes automatically once Nod confirms the connection.
 
@@ -96,15 +98,16 @@ Nod checks Gmail for new mail while it's running. The connection service doesn't
 
 ## When the connection service is busy
 
-All apps connected through the connection service share one allowance for your Nod install. When the service answers HTTP 429 (too many requests) or 503 (unavailable), Nod pauses background reads of all those apps. The pause lasts as long as the service's `Retry-After` header asks, up to 15 minutes. Without that header, the wait starts at one minute. A later refusal doubles it only if that request started after the previous refusal arrived. The wait can grow to 30 minutes. Refusals from requests already in flight do not each add a step. A successful app request that starts after the latest refusal ends the pause.
+All apps connected through the connection service share one allowance for your Nod install. When the service answers HTTP 429 (too many requests) or 503 (unavailable), Nod pauses background reads of all those apps. The pause lasts as long as the service's `Retry-After` header asks, up to 15 minutes. Without that header, the wait starts at one minute. A later refusal doubles it only if that request started after the previous refusal arrived and after the pause ended. The wait can grow to 30 minutes. Refusals from requests already in flight, or sent while the pause is on, such as closing a session or the rest of a batch read, do not add a step. A successful app request that starts after the latest refusal ends the pause.
 
 When the connection service reports its own rate limit or outage during a Gmail inbox check, Nod waits instead of trying that check again immediately. It keeps its cursor and any completed messages for a later check.
 
 During the pause:
 
-- A read you ask for, in chat or a task you started, still tries once. If the service refuses it, the same wait rules apply.
+- A read you ask for, in chat or a task you started, still tries once. If the connected app itself answers with a transient HTTP 429 or 503 (rather than a connection-service pause) and Nod has its full advertised tool schema cached from `SEARCH_TOOLS`, Nod independently confirms the exact action is a read with that schema and retries it once after a short wait—only when no side effect, task, approval or reply has started in the turn, no workspace file upload is involved, the turn's fence is still active, and the connection service is not paused. If the service refuses it, the same wait rules apply.
 - An action, such as sending an email, fails at once with the time the pause ends. Nod doesn't send it, so it can't run twice. Ask again after that time.
-- Background checks, scheduled reads and reads in tasks Nod starts skip these apps. They can try again later.
+- Background checks and reads in tasks Nod starts skip these apps. They can try again later.
+- A [scheduled run](/use/schedules/) doesn't read these apps either, and a scheduled read or tool search the service refuses counts the same way. Nod retries that one read once, after a short random wait, even while the pause is still active, as long as the run hasn't already run an outside action or asked for approval. A task card or progress message from the run doesn't block it. The retry only applies to a refusal the connection service itself sent back, and Nod independently confirms the exact app action is a read before trying it again. The run can finish the work another way and show **Succeeded**. Otherwise it shows **Failed** with the service's reason. Only that one read is retried; the run itself isn't, and the next scheduled run tries again.
 
 Errors name the service's reason, such as `installation_busy`, and the HTTP status. MCP servers, APIs, CLIs and local files don't use the connection service, so the pause doesn't affect them.
 

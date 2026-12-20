@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { FeedbackReceipt, StartupFeedbackContext } from '../../src/shared/feedback';
 import { feedbackLimits } from '../../src/shared/feedback';
 import { Button, Dialog, DialogContent, DialogTitle } from '../../src/web/components/ui';
+import { Checkbox } from '../../src/web/components/check-controls';
 import './feedback.css';
 
 export type StartupFeedbackDesktop = {
@@ -100,9 +101,9 @@ export function StartupFeedback({
         if (!open) close();
       }}
     >
-      <DialogContent className="startup-feedback" aria-describedby={undefined} aria-busy={busy}>
-        <DialogTitle>Report a startup bug</DialogTitle>
-        <p>Nod can send this report while its background service is stopped.</p>
+      <DialogContent className="startup-feedback" aria-busy={busy}>
+        <DialogTitle>Report a bug</DialogTitle>
+        <p>You can review the report before sending it, even if chat isn’t responding.</p>
         {context && (
           <p>
             Recipient:{' '}
@@ -136,12 +137,11 @@ export function StartupFeedback({
               }}
             />
             <label className="startup-feedback-choice">
-              <input
-                type="checkbox"
+              <Checkbox
                 checked={includeReport}
                 disabled={busy}
-                onChange={(event) => {
-                  setIncludeReport(event.target.checked);
+                onCheckedChange={(checked) => {
+                  setIncludeReport(checked);
                   setReview(undefined);
                 }}
               />

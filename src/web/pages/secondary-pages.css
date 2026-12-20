@@ -14,10 +14,6 @@
   margin-bottom: 32px;
   align-items: center;
 }
-.page-title-row {
-  display: flex;
-  align-items: center;
-}
 .secondary-heading-actions {
   display: flex;
   align-items: center;
@@ -35,7 +31,7 @@
 .delete-plan-dialog [id] > span {
   display: block;
   margin-top: 12px;
-  color: var(--text-secondary);
+  color: var(--color-text-secondary);
   font-size: var(--text-control);
 }
 .delete-plan-actions {
@@ -63,9 +59,9 @@
   grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   padding: 24px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--color-border-secondary);
   border-radius: var(--dialog-radius);
-  background: var(--surface);
+  background: var(--color-bg-raised);
 }
 .saved-plan-title {
   display: flex;
@@ -85,7 +81,7 @@
   padding: 4px 12px;
   border-radius: var(--radius-full);
   background: var(--control);
-  color: var(--text-secondary);
+  color: var(--color-text-secondary);
   font-size: var(--text-control);
   font-weight: 500;
 }
@@ -94,21 +90,13 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 4px 8px;
-  color: var(--muted-foreground);
+  color: var(--color-text-tertiary);
   font-size: var(--text-control);
   line-height: 1.5;
 }
 .saved-plan-meta > :not(svg) ~ *::before {
   content: '·';
   margin-right: 8px;
-}
-.saved-plan-summary {
-  overflow: hidden;
-  color: var(--text-secondary);
-  font-size: var(--text-control);
-  line-height: 1.55;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 .saved-plan-details {
   display: grid;
@@ -136,24 +124,20 @@
   min-height: 0;
   overflow: hidden;
 }
-.saved-plan-more > svg {
-  transition: transform 220ms var(--ease-reveal);
-}
 @media (prefers-reduced-motion: reduce) {
-  .saved-plan-details,
-  .saved-plan-more > svg {
+  .saved-plan-details {
     transition: none;
   }
 }
 .saved-plan-description {
-  color: var(--text-secondary);
+  color: var(--color-text-secondary);
   font-size: var(--text-control);
   line-height: 1.65;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 .saved-plan-note {
-  color: var(--muted-foreground);
+  color: var(--color-text-tertiary);
   font-size: var(--text-control);
   line-height: 1.55;
   overflow-wrap: anywhere;
@@ -167,20 +151,6 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 4px;
-}
-.saved-plan-more {
-  margin-left: -12px;
-  padding-inline: 12px;
-}
-.saved-plan-more[aria-expanded='true'] > svg {
-  transform: rotate(180deg);
-}
-.saved-plan-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-left: auto;
 }
 @media (max-width: 550px) {
   .content-page.secondary-page {
@@ -204,14 +174,14 @@
   }
 }
 .statement-summary {
-  color: var(--muted-foreground);
+  color: var(--color-text-tertiary);
   font-size: 24px;
   line-height: 1.35;
   letter-spacing: -0.01em;
   text-wrap: pretty;
 }
 .statement-summary b {
-  color: var(--foreground);
+  color: var(--color-text);
   font-weight: 500;
 }
 .statement {
@@ -224,20 +194,23 @@
   border: 0;
   border-bottom: 2px dotted var(--brand-pink);
   background: none;
-  color: var(--foreground);
+  color: var(--color-text);
   font: inherit;
   font-weight: 500;
   letter-spacing: inherit;
   cursor: pointer;
 }
 .statement-value:hover,
-.statement-value[data-state='open'] {
+.statement-value[data-popup-open] {
   border-bottom-style: solid;
 }
 .statement-value:focus-visible {
   outline: 2px solid var(--primary);
   outline-offset: 2px;
   border-radius: 4px;
+}
+.statement-pop-positioner {
+  z-index: 60;
 }
 .statement-pop {
   z-index: 60;
@@ -246,18 +219,18 @@
   width: max-content;
   max-width: calc(100vw - 32px);
   padding: 16px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--color-border-secondary);
   border-radius: var(--card-radius);
-  background: var(--surface-overlay);
+  background: var(--color-bg-overlay);
   box-shadow: var(--shadow-menu);
 }
 .statement-pop small {
-  color: var(--muted-foreground);
+  color: var(--color-text-tertiary);
   font-size: 12px;
   line-height: 1.5;
 }
 .statement-empty {
-  color: var(--muted-foreground);
+  color: var(--color-text-tertiary);
   font-size: var(--text-control);
 }
 @media (max-width: 640px) {

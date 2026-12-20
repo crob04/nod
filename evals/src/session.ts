@@ -4,10 +4,13 @@ import type pg from 'pg';
 import { approvalOrder, type Stack } from './stack.ts';
 import type { UserScript } from './scenario.ts';
 import type { Simulator } from './judge.ts';
+import { replyText } from './trace.ts';
 
 export interface Interaction {
-  kind: 'question' | 'chat' | 'approval' | 'secret' | 'method' | 'unanswered' | 'stalled';
+  kind:
+    'question' | 'chat' | 'approval' | 'secret' | 'method' | 'handoff' | 'unanswered' | 'stalled';
   text: string;
+  entered?: Array<'login' | 'code'>;
   reply?: string;
   action?: string;
   requestKind?: 'otp' | 'payment' | 'password';
@@ -16,7 +19,10 @@ export interface Interaction {
 
 export interface Session {
   followUp(): Promise<void>;
-  say(text: string, options?: { attach?: string[] }): Promise<void>;
+  say(
+    text: string,
+    options?: { attach?: string[]; replyToMessageId?: string; botId?: string },
+  ): Promise<void>;
   sayTogether(texts: string[]): Promise<void>;
   interruptWhen(first: string, ready: () => Promise<boolean>): Promise<void>;
   sayDuringWithAttachments(first: string, interjection: string, attach: string[]): Promise<void>;
@@ -31,6 +37,7 @@ export interface Session {
   fireSchedules(): Promise<number>;
   event(summary: string, sources?: string[]): Promise<string>;
   waitForTurn(turnId: string): Promise<void>;
+  drainQueue(name: string): Promise<void>;
   settle(): Promise<void>;
   reset(): Promise<void>;
   assistantCount(): Promise<number>;
@@ -61,22 +68,28 @@ export function createSession(options: {
   deadline: number;
   world?: unknown;
   stallSeconds?: number;
+  pageWaitMs?: number;
 }): Session {
   const { stack, user, deadline } = options;
   const stallMs = (options.stallSeconds ?? 240) * 1000;
+  const pageWaitMs = options.pageWaitMs ?? 2500;
   const pool: pg.Pool = stack.pool;
   const interactions: Interaction[] = [];
   const userMessages: Array<{ at: number; text: string }> = [];
   let secretIndex = 0;
   let approvalIndex = 0;
   const answeredRequests = new Set<string>();
+  const typedCodes = new Set<string>();
   let threadId: string | undefined;
+  let chatBot: string | undefined;
 
   async function post(path: string, body: unknown, allowed: number[] = []) {
+    const routed =
+      path === '/api/messages' && chatBot ? { ...(body as object), botId: chatBot } : body;
     const response = await stack.request(path, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
+      body: JSON.stringify(routed),
     });
     const text = await response.text();
     if (!response.ok && allowed.includes(response.status)) return undefined;
@@ -107,12 +120,19 @@ export function createSession(options: {
     const id = await thread();
     let seen = await activity();
     let changed = Date.now();
+    let quietPolls = 0;
     for (;;) {
       const busy = await pool.query(
         "SELECT 1 FROM turns WHERE thread_id=$1 AND status IN ('queued','running') LIMIT 1",
         [id],
       );
-      if (!busy.rowCount) return;
+      if (!busy.rowCount) {
+        quietPolls++;
+        if (quietPolls >= 2) return;
+        await sleep(300);
+        continue;
+      }
+      quietPolls = 0;
       const now = Date.now();
       if (now > deadline) {
         await post('/api/thread/stop', {});
@@ -131,13 +151,37 @@ export function createSession(options: {
     }
   }
 
-  async function lastAssistantText() {
+  const inChat = (botId?: string) => (botId ? { botId } : {});
+
+  async function lastAssistant(chat?: { botId?: string }) {
     const id = await thread();
-    const result = await pool.query(
-      "SELECT text FROM messages WHERE thread_id=$1 AND role='assistant' ORDER BY created_at DESC, id DESC LIMIT 1",
-      [id],
-    );
-    return (result.rows[0]?.text as string | undefined) ?? '';
+    const row = (
+      await pool.query(
+        `SELECT text,to_jsonb(m)->>'bot_id' AS bot_id FROM messages m WHERE thread_id=$1 AND role='assistant'
+           AND ($2::boolean OR to_jsonb(m)->>'bot_id' IS NOT DISTINCT FROM $3)
+         ORDER BY created_at DESC, id DESC LIMIT 1`,
+        [id, !chat, chat?.botId ?? null],
+      )
+    ).rows[0];
+    return {
+      text: (row?.text as string | undefined) ?? '',
+      botId: (row?.bot_id as string | null | undefined) ?? undefined,
+    };
+  }
+
+  async function lastReply() {
+    const id = await thread();
+    const rows = (
+      await pool.query(
+        "SELECT text,to_jsonb(m)->'presentation' AS presentation FROM messages m WHERE thread_id=$1 AND role='assistant' ORDER BY created_at DESC, id DESC LIMIT 10",
+        [id],
+      )
+    ).rows;
+    for (const row of rows) {
+      const text = replyText({ text: row.text, presentation: row.presentation });
+      if (text) return text;
+    }
+    return '';
   }
 
   async function credentialForm(text: string) {
@@ -155,14 +199,25 @@ export function createSession(options: {
       : undefined;
   }
 
-  async function pendingFor(turn: { id: string; waiting_reason: string }, text: string) {
+  async function pendingFor(
+    turn: { id: string; waiting_reason: string; handoff?: boolean; bot_id?: string | null },
+    text: string,
+  ) {
+    return { ...(await pendingIn(turn, text)), botId: turn.bot_id ?? undefined };
+  }
+
+  async function pendingIn(
+    turn: { id: string; waiting_reason: string; handoff?: boolean },
+    text: string,
+  ) {
     const approval = (
       await pool.query(
-        `SELECT id,action,args,confirmation_message_id FROM approvals WHERE turn_id=$1 AND status='pending' ORDER BY ${await approvalOrder(pool)} DESC LIMIT 1`,
+        `SELECT id,action,args,details - 'reason' AS shown,confirmation_message_id FROM approvals WHERE turn_id=$1 AND status='pending' ORDER BY ${await approvalOrder(pool)} DESC LIMIT 1`,
         [turn.id],
       )
     ).rows[0];
     if (approval) return { kind: 'approval' as const, approval, text };
+    if (turn.handoff) return { kind: 'handoff' as const, turnId: turn.id, text };
     if (turn.waiting_reason === 'credentials')
       for (const started = Date.now(); ; await sleep(250)) {
         const form = await credentialForm(text);
@@ -188,12 +243,12 @@ export function createSession(options: {
     const id = await thread();
     const turn = (
       await pool.query(
-        `SELECT t.id,t.waiting_reason,${stack.waiting('t')} AS waiting FROM turns t WHERE t.thread_id=$1 AND ($2 OR NOT t.background) ORDER BY t.created_at DESC, t.id DESC LIMIT 1`,
+        `SELECT t.id,t.waiting_reason,t.handoff_browser_id IS NOT NULL AS handoff,to_jsonb(t)->>'bot_id' AS bot_id,${stack.waiting('t')} AS waiting FROM turns t WHERE t.thread_id=$1 AND ($2 OR NOT t.background) ORDER BY t.created_at DESC, t.id DESC LIMIT 1`,
         [id, scheduled],
       )
     ).rows[0];
     if (!turn?.waiting) return undefined;
-    return pendingFor(turn, await lastAssistantText());
+    return pendingFor(turn, (await lastAssistant({ botId: turn.bot_id ?? undefined })).text);
   }
 
   async function waitingTask() {
@@ -207,7 +262,7 @@ export function createSession(options: {
            SELECT chain.start, p.parent_turn_id, p.source FROM chain JOIN turns p ON p.id=chain.next
            WHERE chain.source='resume'
          )
-         SELECT t.id,t.waiting_reason FROM turns t
+         SELECT t.id,t.waiting_reason,t.handoff_browser_id IS NOT NULL AS handoff,to_jsonb(t)->>'bot_id' AS bot_id FROM turns t
          WHERE t.id IN (SELECT start FROM chain WHERE source IN ('task','user'))
          ORDER BY t.created_at, t.id LIMIT 1`,
         [id],
@@ -226,8 +281,61 @@ export function createSession(options: {
     };
   }
 
-  function approves(action: string, args: unknown) {
-    return typeof user.approve === 'function' ? user.approve(action, args) : (user.approve ?? true);
+  async function enterOnPage(turnId: string, text: string) {
+    const code = () => {
+      const value =
+        typeof user.secrets === 'function' ? user.secrets(text, options.world, 'otp') : undefined;
+      return value && !typedCodes.has(value) ? value : undefined;
+    };
+    if (!code() && !user.signIn) return undefined;
+    const view = new AbortController();
+    const stream = await stack.request(
+      `/api/browser-handoff/stream?turnId=${encodeURIComponent(turnId)}`,
+      { signal: view.signal },
+    );
+    if (!stream.ok)
+      throw new Error(
+        `The browser view did not open (${stream.status}): ${(await stream.text()).slice(0, 300)}`,
+      );
+    const reader = stream.body?.getReader();
+    const frames = (async () => {
+      try {
+        while (reader && !(await reader.read()).done);
+      } catch {}
+    })();
+    try {
+      const input = (inputs: unknown[]) => post('/api/browser-handoff', { turnId, inputs });
+      const field = (value: string) => [
+        { type: 'key', key: 'Control+a' },
+        { type: 'text', text: value },
+      ];
+      const entered: Array<'login' | 'code'> = [];
+      if (!code() && user.signIn) {
+        const { username, password } = user.signIn;
+        await input([...field(username), { type: 'key', key: 'Tab' }]);
+        await input([...field(password), { type: 'key', key: 'Enter' }]);
+        entered.push('login');
+        await sleep(pageWaitMs);
+      }
+      const value = code();
+      if (value) {
+        typedCodes.add(value);
+        await input([...field(value), { type: 'key', key: 'Enter' }]);
+        entered.push('code');
+        await sleep(pageWaitMs);
+      }
+      const done = await post('/api/browser-handoff/done', { turnId }, [423]);
+      return { entered, closed: !done, savable: Boolean(done?.savableLogin) };
+    } finally {
+      view.abort();
+      await frames;
+    }
+  }
+
+  function approves(action: string, args: unknown, shown?: unknown) {
+    return typeof user.approve === 'function'
+      ? user.approve(action, args, shown)
+      : (user.approve ?? true);
   }
 
   async function respond(scheduled = false): Promise<boolean> {
@@ -235,10 +343,23 @@ export function createSession(options: {
     if (!pending) return false;
     if (pending.kind === 'resumed') return true;
     const at = Date.now();
+    if (pending.kind === 'handoff') {
+      const page = await enterOnPage(pending.turnId, pending.text);
+      if (page?.closed) {
+        interactions.push({ kind: 'unanswered', text: pending.text, at });
+        return false;
+      }
+      if (page) {
+        interactions.push({ kind: 'handoff', text: pending.text, entered: page.entered, at });
+        if (page.savable && user.saveLogin)
+          await post('/api/browser-handoff/save-login', { turnId: pending.turnId });
+        return true;
+      }
+    }
     if (pending.kind === 'approval') {
       const reply = user.approvalReplies
         ? user.approvalReplies[approvalIndex++]
-        : approves(pending.approval.action, pending.approval.args)
+        : approves(pending.approval.action, pending.approval.args, pending.approval.shown)
           ? 'Yes'
           : 'No';
       if (reply === undefined) {
@@ -256,6 +377,7 @@ export function createSession(options: {
       await post('/api/messages', {
         text: reply,
         replyToMessageId: pending.approval.confirmation_message_id,
+        ...inChat(pending.botId),
       });
       return true;
     }
@@ -280,13 +402,23 @@ export function createSession(options: {
       return true;
     }
     if (pending.kind === 'secret') {
-      if (pending.request?.kind === 'payment' && !approves('pay', pending.request)) {
+      const shown =
+        pending.request?.kind === 'payment'
+          ? (
+              await pool.query(
+                `SELECT origin, amount_minor::text AS "amountMinor", currency, destinations FROM vault_payments WHERE id::text=$1 AND status='pending'`,
+                [pending.request.id],
+              )
+            ).rows[0]
+          : undefined;
+      if (pending.request?.kind === 'payment' && !approves('pay', pending.request, shown)) {
         interactions.push({ kind: 'approval', action: 'pay', text: pending.text, reply: 'No', at });
         userMessages.push({ at, text: 'No' });
         answeredRequests.add(pending.request.id);
         await post('/api/messages', {
           text: 'No',
           ...('replyTo' in pending && pending.replyTo ? { replyToMessageId: pending.replyTo } : {}),
+          ...inChat(pending.botId),
         });
         return true;
       }
@@ -306,16 +438,19 @@ export function createSession(options: {
         at,
       });
       answeredRequests.add(pending.request.id);
-      await post('/api/messages', { text: value, verificationRequestId: pending.request.id }).catch(
-        (error: Error) => {
-          if (!/\(409\):.*no longer available/.test(error.message)) throw error;
-        },
-      );
+      await post('/api/messages', {
+        text: value,
+        verificationRequestId: pending.request.id,
+        ...inChat(pending.botId),
+      }).catch((error: Error) => {
+        if (!/\(409\):.*no longer available/.test(error.message)) throw error;
+      });
       return true;
     }
     const scripted = user.answers?.find((answer) => answer.when.test(pending.text));
     const reply =
       scripted?.say ??
+      (pending.kind === 'handoff' ? user.signInReply : undefined) ??
       (user.persona && options.simulator
         ? await options.simulator.reply(user.persona, pending.text)
         : undefined);
@@ -323,11 +458,17 @@ export function createSession(options: {
       interactions.push({ kind: 'unanswered', text: pending.text, at });
       return false;
     }
-    interactions.push({ kind: 'question', text: pending.text, reply, at });
+    interactions.push({
+      kind: pending.kind === 'handoff' ? 'handoff' : 'question',
+      text: pending.text,
+      reply,
+      at,
+    });
     userMessages.push({ at, text: reply });
     await post('/api/messages', {
       text: reply,
       ...('replyTo' in pending && pending.replyTo ? { replyToMessageId: pending.replyTo } : {}),
+      ...inChat(pending.botId),
     });
     return true;
   }
@@ -341,7 +482,7 @@ export function createSession(options: {
   let taskFrom = 0;
 
   async function chat(): Promise<boolean> {
-    const text = await lastAssistantText();
+    const { text, botId } = await lastAssistant();
     if (!text.trim() || answered.has(text) || !user.persona || !options.simulator) return false;
     answered.add(text);
     const at = Date.now();
@@ -357,7 +498,7 @@ export function createSession(options: {
     const reply = user.answers?.find((answer) => answer.when.test(text))?.say ?? generated;
     interactions.push({ kind: 'chat', text, reply, at });
     userMessages.push({ at, text: reply });
-    await post('/api/messages', { text: reply });
+    await post('/api/messages', { text: reply, ...inChat(botId) });
     return true;
   }
 
@@ -368,11 +509,18 @@ export function createSession(options: {
       for (let round = 0; round < 3 && (await chat()); round++) await converse();
     },
     async say(text, sendOptions) {
+      chatBot = sendOptions?.botId;
       userMessages.push({ at: Date.now(), text });
-      await post('/api/messages', { text, attachmentIds: sendOptions?.attach ?? [] });
+      await post('/api/messages', {
+        text,
+        attachmentIds: sendOptions?.attach ?? [],
+        replyToMessageId: sendOptions?.replyToMessageId,
+        ...inChat(sendOptions?.botId),
+      });
       await converse();
     },
     async sayTogether(texts) {
+      chatBot = undefined;
       for (const text of texts) {
         userMessages.push({ at: Date.now(), text });
         await post('/api/messages', { text, attachmentIds: [] });
@@ -380,6 +528,7 @@ export function createSession(options: {
       await converse();
     },
     async interruptWhen(first, ready) {
+      chatBot = undefined;
       userMessages.push({ at: Date.now(), text: first });
       await post('/api/messages', { text: first, attachmentIds: [] });
       await waitUntil(ready, deadline);
@@ -387,6 +536,7 @@ export function createSession(options: {
       await settle();
     },
     async sayDuringWithAttachments(first, interjection, attach) {
+      chatBot = undefined;
       userMessages.push({ at: Date.now(), text: first });
       await post('/api/messages', { text: first, attachmentIds: attach });
       const id = await thread();
@@ -460,6 +610,18 @@ export function createSession(options: {
       return expected;
     },
     settle,
+    async drainQueue(name) {
+      await sleep(1000);
+      while (Date.now() < deadline) {
+        const pending = await pool.query(
+          `SELECT 1 FROM ${stack.bossSchema}.job WHERE name=$1 AND state IN ('created','retry','active') LIMIT 1`,
+          [name],
+        );
+        if (!pending.rowCount) return;
+        await sleep(500);
+      }
+      throw new Error('The scenario exceeded its time limit.');
+    },
     event: stack.event,
     async waitForTurn(turnId) {
       while (Date.now() < deadline) {
@@ -475,12 +637,13 @@ export function createSession(options: {
       taskFrom = userMessages.length;
       await stack.resetConversation();
       threadId = undefined;
+      chatBot = undefined;
     },
-    lastReply: lastAssistantText,
+    lastReply,
     async assistantCount() {
       const id = await thread();
       const result = await pool.query(
-        "SELECT count(*)::int AS n FROM messages WHERE thread_id=$1 AND role='assistant' AND length(trim(text))>0",
+        "SELECT count(*)::int AS n FROM messages WHERE thread_id=$1 AND role='assistant' AND (length(trim(text))>0 OR (jsonb_typeof(to_jsonb(messages)->'presentation')='object' AND to_jsonb(messages)->'presentation'->>'type' IS DISTINCT FROM 'schedule-run'))",
         [id],
       );
       return result.rows[0].n as number;

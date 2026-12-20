@@ -1,8 +1,19 @@
 import { spawn } from 'node:child_process';
 import { createHash, X509Certificate } from 'node:crypto';
-import { cp, mkdir, mkdtemp, open, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import {
+  cp,
+  lstat,
+  mkdir,
+  mkdtemp,
+  open,
+  readdir,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { runtimePlatform } from './runtime-inputs.mjs';
@@ -22,6 +33,27 @@ export async function hardenElectron(application) {
   for (const [fuse, enabled] of Object.entries(productionFuses))
     if (actual[fuse] !== (enabled ? FuseState.ENABLE : FuseState.DISABLE))
       throw new Error('The Electron production settings failed verification.');
+}
+
+export function resolveRuntimeDescriptor(root, argv) {
+  const descriptorOption = argv.indexOf('--runtime-descriptor');
+  if (
+    descriptorOption >= 0 &&
+    (!argv[descriptorOption + 1] || argv[descriptorOption + 1].startsWith('--'))
+  )
+    throw new Error('Pass the path to runtime-release.json after --runtime-descriptor.');
+  const path =
+    descriptorOption < 0
+      ? join(
+          resolve(
+            process.env.NOD_RUNTIME_RELEASE_DIR || join(root, '.local', 'desktop-runtime-release'),
+          ),
+          'runtime-release.json',
+        )
+      : resolve(root, argv[descriptorOption + 1]);
+  if (basename(path) !== 'runtime-release.json')
+    throw new Error('The runtime descriptor must be named runtime-release.json.');
+  return path;
 }
 
 const directory = dirname(fileURLToPath(import.meta.url));
@@ -217,6 +249,23 @@ export function signingArguments(configuration) {
     configuration.keychain,
     configuration.mode === 'developer-id' ? '--timestamp' : '--timestamp=none',
   ];
+}
+
+export async function linkDuplicateFiles(paths) {
+  const seen = new Map();
+  for (const path of paths) {
+    if (!(await lstat(path)).isFile()) continue;
+    const hash = createHash('sha256')
+      .update(await readFile(path))
+      .digest('hex');
+    const original = seen.get(hash);
+    if (!original) {
+      seen.set(hash, path);
+      continue;
+    }
+    await rm(path);
+    await symlink(relative(dirname(path), original), path);
+  }
 }
 
 export async function nativeFiles(root) {

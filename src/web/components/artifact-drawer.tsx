@@ -1,17 +1,17 @@
+import { trackResize } from '../lib/track-resize';
 import {
+  lazy,
   memo,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
-  useMemo,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
-  type ReactNode,
 } from 'react';
 import {
   Check,
-  ChevronDown,
   ChevronLeft,
   ChevronRight,
   CodeXml,
@@ -24,30 +24,23 @@ import {
 import { attachmentKind, fileSize, fileType, vectorImage } from '../lib/attachment-kind';
 import { localPreviewUrl, ownedArtifactUrl } from '../lib/attachment-url';
 import { readUiPreference, writeUiPreference } from '../lib/ui-preferences';
-import { ArtifactDrawerContext } from './artifact-context';
 import { FileGlyph } from './attachment-glyph';
-import {
-  restoreAttachmentFocus,
-  type AttachmentTrigger,
-  type ImagePreview,
-} from './attachment-images';
-import AttachmentData, { PreviewUnavailable } from './attachment-data';
-import PdfPreview from './attachment-pdf';
+import type { Artifact } from '../../shared/contracts';
+import type { ImagePreview } from './attachment-images';
+import { PreviewLoading, PreviewUnavailable } from './attachment-status';
+
+const AttachmentData = lazy(() => import('./attachment-data'));
+const Select = lazy(() => import('./select'));
+const PdfPreview = lazy(() => import('./attachment-pdf'));
 import { FileActions, fileDrag, prepareFile } from './file-actions';
-import { apiResponse } from '../lib/api';
-import { Button } from './ui';
+import { apiResponse, errorMessage, responseError } from '../lib/api';
+import { Button, Toggle, ToggleGroup } from './ui';
 import { Tooltip } from './tooltip';
 import { SharedMessageCard } from './shared-message-card';
-import { StickerPlayer } from './sticker-player';
-import { AudioPlayer } from './audio-player';
-import {
-  analyticsForCurrentSession,
-  captureAnalytics,
-  observeAnalyticsView,
-} from '../lib/analytics';
+import { AudioPlayer, StickerPlayer } from './media-players';
+import { analyticsForCurrentSession, observeAnalyticsView } from '../lib/analytics';
 import { AttachmentVideo } from './attachment-video';
-import { MessagePresentation } from './message-presentation';
-import { presentationText } from '../../shared/presentation';
+import { usePresentations } from '../hooks/use-presentations';
 
 const minimumWidth = 360;
 const minimumChat = 360;
@@ -152,20 +145,24 @@ const ArtifactView = memo(function ArtifactView({
   mode,
   stage,
   onDetail,
+  onSaved,
 }: {
   item: ImagePreview;
   mode: 'preview' | 'code';
   stage: string;
   onDetail(detail: string): void;
+  onSaved?(artifact: Artifact): void;
 }) {
   const [failed, setFailed] = useState(false);
   const fail = useCallback(() => setFailed(true), []);
   const kind = attachmentKind(item.mimeType ?? '', item.name);
-  if (failed) return <PreviewUnavailable item={item} />;
-  if (item.presentation)
+  const presentations = usePresentations(Boolean(item.presentation));
+  if (failed || presentations === null) return <PreviewUnavailable item={item} />;
+  if (item.presentation && !presentations) return <PreviewLoading />;
+  if (item.presentation && presentations)
     return (
       <div className="artifact-stage is-presentation" data-artifact-scroll="">
-        <MessagePresentation
+        <presentations.MessagePresentation
           value={item.presentation}
           analyticsKey={item.id.slice('presentation:'.length)}
         />
@@ -190,7 +187,11 @@ const ArtifactView = memo(function ArtifactView({
       </div>
     );
   if (kind === 'image' && mode === 'code' && ownedArtifactUrl(item.url))
-    return <AttachmentData item={item} kind="text" mode="code" stage={stage} onDetail={onDetail} />;
+    return (
+      <Suspense fallback={<PreviewLoading />}>
+        <AttachmentData item={item} kind="text" mode="code" stage={stage} onDetail={onDetail} />
+      </Suspense>
+    );
   if (kind === 'image') return <ImageView item={item} onDetail={onDetail} onError={fail} />;
   if (kind === 'video') return <VideoView item={item} onDetail={onDetail} onError={fail} />;
   if (kind === 'audio')
@@ -199,8 +200,24 @@ const ArtifactView = memo(function ArtifactView({
         <AudioPlayer item={item} onDuration={(seconds) => onDetail(duration(seconds))} />
       </div>
     );
-  if (kind === 'pdf') return <PdfPreview url={item.url} onDetail={onDetail} />;
-  return <AttachmentData item={item} kind={kind} mode={mode} stage={stage} onDetail={onDetail} />;
+  if (kind === 'pdf')
+    return (
+      <Suspense fallback={<PreviewLoading />}>
+        <PdfPreview url={item.url} onDetail={onDetail} />
+      </Suspense>
+    );
+  return (
+    <Suspense fallback={<PreviewLoading />}>
+      <AttachmentData
+        item={item}
+        kind={kind}
+        mode={mode}
+        stage={stage}
+        onDetail={onDetail}
+        onSaved={onSaved}
+      />
+    </Suspense>
+  );
 });
 
 function storedWidth() {
@@ -208,26 +225,43 @@ function storedWidth() {
   return Number.isFinite(value) && value >= minimumWidth ? value : null;
 }
 
+const byId = (left: ImagePreview, right: ImagePreview) => (left.id < right.id ? -1 : 1);
+
 function RetainedArtifact({
   item,
   mode,
   stage,
   report,
+  onSaved,
 }: {
   item: ImagePreview;
   mode: 'preview' | 'code';
   stage: string;
   report(id: string, detail: string): void;
+  onSaved?(previousId: string, artifact: Artifact): void;
 }) {
   const onDetail = useCallback((value: string) => report(item.id, value), [item.id, report]);
-  return <ArtifactView item={item} mode={mode} stage={stage} onDetail={onDetail} />;
+  const handleSaved = useCallback(
+    (artifact: Artifact) => onSaved?.(item.id, artifact),
+    [item.id, onSaved],
+  );
+  return (
+    <ArtifactView
+      item={item}
+      mode={mode}
+      stage={stage}
+      onDetail={onDetail}
+      onSaved={onSaved ? handleSaved : undefined}
+    />
+  );
 }
 
-function ArtifactDrawer({
+export default function ArtifactDrawer({
   items,
   current,
   onSelect,
   onClose,
+  onSaved,
   visible = true,
 }: {
   visible?: boolean;
@@ -235,8 +269,10 @@ function ArtifactDrawer({
   current: ImagePreview;
   onSelect(id: string): void;
   onClose(): void;
+  onSaved?(previousId: string, artifact: Artifact): void;
 }) {
   const root = useRef<HTMLElement>(null);
+  const mounted = useRef(false);
   const [pageWidth, setPageWidth] = useState(0);
   const [width, setWidth] = useState<number | null>(storedWidth);
   const [expanded, setExpanded] = useState(false);
@@ -278,8 +314,9 @@ function ArtifactDrawer({
   const vector = kind === 'image' && vectorImage(current.mimeType ?? '', current.name);
   const modes =
     kind === 'markdown' || kind === 'html' || kind === 'csv' || kind === 'n8n-workflow' || vector;
+  const presentations = usePresentations(Boolean(current.presentation));
   const copyable =
-    Boolean(current.presentation) ||
+    Boolean(current.presentation && presentations) ||
     (['markdown', 'html', 'csv', 'text', 'n8n-workflow'].includes(kind ?? '') &&
       (ownedArtifactUrl(current.url) || localPreviewUrl(current.url)));
 
@@ -323,9 +360,15 @@ function ArtifactDrawer({
       document.documentElement.style.removeProperty('--artifact-drawer-space');
     };
   }, []);
-  useEffect(() => {
-    if (visible && !root.current?.contains(document.activeElement))
+  useLayoutEffect(() => {
+    const focused = document.activeElement;
+    if (
+      visible &&
+      (mounted.current || focused === document.body) &&
+      !root.current?.contains(focused)
+    )
       root.current?.focus({ preventScroll: true });
+    mounted.current = true;
   }, [current.id, visible]);
   useEffect(() => {
     root.current?.querySelectorAll<HTMLMediaElement>('audio,video').forEach((media) => {
@@ -408,8 +451,6 @@ function ArtifactDrawer({
     const page = root.current?.parentElement;
     if (!page || event.button !== 0) return;
     event.preventDefault();
-    const handle = event.currentTarget;
-    handle.setPointerCapture(event.pointerId);
     const right = page.getBoundingClientRect().right;
     let latest = docked;
     page.classList.add('is-resizing-artifact');
@@ -421,19 +462,17 @@ function ArtifactDrawer({
     };
     const stop = () => {
       page.classList.remove('is-resizing-artifact');
-      handle.removeEventListener('pointermove', follow);
       writeUiPreference('nod.artifact-width', String(latest));
     };
-    handle.addEventListener('pointermove', follow);
-    handle.addEventListener('pointerup', stop, { once: true });
-    handle.addEventListener('pointercancel', stop, { once: true });
+    trackResize(event, follow, stop);
   }
   async function copy() {
     const capture = analyticsForCurrentSession();
     try {
       setCopyError('');
       if (current.presentation) {
-        await navigator.clipboard.writeText(presentationText(current.presentation));
+        if (!presentations) return;
+        await navigator.clipboard.writeText(presentations.presentationText(current.presentation));
         capture('presentation_action', {
           kind: current.presentation.type,
           location: 'drawer',
@@ -441,13 +480,13 @@ function ArtifactDrawer({
         });
       } else {
         const response = await apiResponse(current.url);
-        if (!response.ok) throw new Error('The file could not be loaded.');
+        if (!response.ok) throw await responseError(response);
         await navigator.clipboard.writeText(await response.text());
         capture('artifact_action', { kind: kind ?? 'file', location: 'drawer', action: 'copy' });
       }
       setCopied(true);
-    } catch {
-      setCopyError('Could not copy. Select the text or download the file.');
+    } catch (cause) {
+      setCopyError(`Could not copy. ${errorMessage(cause)} Select the text or download the file.`);
     }
   }
   const meta = current.presentation
@@ -507,23 +546,16 @@ function ArtifactDrawer({
           <div className="artifact-drawer-title">
             <h2>
               {items.length > 1 ? (
-                <span className="artifact-drawer-picker">
-                  <span aria-hidden="true">{current.name}</span>
-                  <ChevronDown size={12} aria-hidden="true" />
-                  <Tooltip content={current.name}>
-                    <select
-                      aria-label="Choose a file"
-                      value={current.id}
-                      onChange={(event) => onSelect(event.target.value)}
-                    >
-                      {items.map((item) => (
-                        <option value={item.id} key={item.id}>
-                          {item.name}
-                        </option>
-                      ))}
-                    </select>
-                  </Tooltip>
-                </span>
+                <Suspense fallback={<span>{current.name}</span>}>
+                  <Select
+                    className="artifact-drawer-picker"
+                    aria-label="Choose a file"
+                    title={current.name}
+                    options={items.map((item) => ({ value: item.id, label: item.name }))}
+                    value={current.id}
+                    onValueChange={onSelect}
+                  />
+                </Suspense>
               ) : (
                 <Tooltip content={current.name}>
                   <span>{current.name}</span>
@@ -534,20 +566,20 @@ function ArtifactDrawer({
           </div>
           <div className="artifact-drawer-actions">
             {modes && (
-              <div className="artifact-segmented" role="group" aria-label="View">
+              <ToggleGroup
+                className="artifact-segmented"
+                aria-label="View"
+                value={[mode]}
+                onValueChange={([value]) => value && setMode(value)}
+              >
                 {(['preview', 'code'] as const).map((value) => (
                   <Tooltip content={value === 'preview' ? 'Preview' : 'Code'} key={value}>
-                    <button
-                      type="button"
-                      aria-pressed={mode === value}
-                      aria-label={value === 'preview' ? 'Preview' : 'Code'}
-                      onClick={() => setMode(value)}
-                    >
+                    <Toggle value={value} aria-label={value === 'preview' ? 'Preview' : 'Code'}>
                       {value === 'preview' ? <Eye size={16} /> : <CodeXml size={16} />}
-                    </button>
+                    </Toggle>
                   </Tooltip>
                 ))}
-              </div>
+              </ToggleGroup>
             )}
             {items.length > 1 && (
               <div className="artifact-drawer-nav">
@@ -615,7 +647,7 @@ function ArtifactDrawer({
         </header>
         {copyError && <p role="status">{copyError}</p>}
         <div className="artifact-drawer-body">
-          {viewed.current.map((item) => (
+          {viewed.current.toSorted(byId).map((item) => (
             <div
               key={`${item.id}:${item.url}`}
               hidden={item.id !== current.id}
@@ -626,76 +658,12 @@ function ArtifactDrawer({
                 mode={modesByFile.current.get(item.id) ?? 'preview'}
                 stage={stage}
                 report={reportDetail}
+                onSaved={item.readOnly ? undefined : onSaved}
               />
             </div>
           ))}
         </div>
       </div>
     </aside>
-  );
-}
-
-export function ArtifactWorkspace({
-  files,
-  className,
-  children,
-}: {
-  files: ImagePreview[];
-  className: string;
-  children: ReactNode;
-}) {
-  const [state, setState] = useState<{ id: string; source?: 'drafts' } | null>(null);
-  const [drafts, setDrafts] = useState<ImagePreview[]>([]);
-  const trigger = useRef<AttachmentTrigger | null>(null);
-  const items = state?.source === 'drafts' ? drafts : files;
-  const retained = useRef<ImagePreview | null>(null);
-  const current = state ? items.find((item) => item.id === state.id) : undefined;
-  if (current) retained.current = current;
-  const displayed =
-    current ?? (retained.current && items.find((item) => item.id === retained.current!.id));
-  const open = useCallback((id: string, from?: AttachmentTrigger, source?: 'drafts') => {
-    trigger.current = from ?? null;
-    setState({ id, source });
-  }, []);
-  const close = useCallback(() => {
-    setState(null);
-    restoreAttachmentFocus(trigger.current);
-  }, []);
-  const value = useMemo(
-    () => ({ selectedId: current?.id ?? null, open, setDrafts }),
-    [current?.id, open],
-  );
-  return (
-    <ArtifactDrawerContext.Provider value={value}>
-      <div
-        className={className}
-        onClick={(event) => {
-          if (event.defaultPrevented || !(event.target instanceof Element)) return;
-          const link = event.target.closest<HTMLAnchorElement>('a[download]');
-          const url = link?.getAttribute('href');
-          if (!url || !ownedArtifactUrl(url)) return;
-          const file = [...files, ...drafts].find(
-            (item) => item.url === url || item.downloadUrl === url,
-          );
-          if (!file) return;
-          captureAnalytics('artifact_action', {
-            kind: attachmentKind(file.mimeType ?? '', file.name) ?? 'file',
-            location: link?.closest('.artifact-drawer') ? 'drawer' : 'message',
-            action: 'download_requested',
-          });
-        }}
-      >
-        {children}
-        {displayed && (
-          <ArtifactDrawer
-            visible={Boolean(current)}
-            items={items}
-            current={displayed}
-            onSelect={(id) => setState({ id, source: state?.source })}
-            onClose={close}
-          />
-        )}
-      </div>
-    </ArtifactDrawerContext.Provider>
   );
 }

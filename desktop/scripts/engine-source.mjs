@@ -13,9 +13,9 @@ export async function copyEngineSource({ root, target, platform = 'darwin' }) {
     'desktop/main/engine.mjs',
     'desktop/main/feedback.mjs',
     'desktop/main/system-certificates.mjs',
-    'desktop/main/onepassword.mjs',
     'desktop/runtime/index.mjs',
     'desktop/runtime/assets.mjs',
+    'desktop/runtime/database.mjs',
     'desktop/runtime/guest-config.mjs',
     ...(platform === 'win32'
       ? ['desktop/runtime/windows.mjs', 'desktop/runtime/protect-profile.ps1']
@@ -24,7 +24,8 @@ export async function copyEngineSource({ root, target, platform = 'darwin' }) {
     await mkdir(dirname(join(target, path)), { recursive: true });
     await copyBundleSource(join(root, path), join(target, path), (file) => {
       const path = relative(root, file).replaceAll('\\', '/');
-      return !/^src\/web(?:\/|$)|\.(?:map|tsbuildinfo)$|\.d\.(?:ts|mts|cts)$/.test(path);
+      if (/^dist\/web\/assets\/GeistMono-Core-[\w-]{8}\.woff2$/.test(path)) return false;
+      return !/^src\/web(?:\/|$)|\.(?:map|tsbuildinfo|br)$|\.d\.(?:ts|mts|cts)$/.test(path);
     });
   }
   const manifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));

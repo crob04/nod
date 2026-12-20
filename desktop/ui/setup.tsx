@@ -1,12 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { SetupProgress } from '../../src/web/components/setup-progress';
+import { Progress } from './progress';
 import { PasswordInput } from '../../src/web/components/password-input';
 import { Welcome, WelcomeNote } from '../../src/web/pages/onboarding/steps/welcome';
 import { OnboardingFrame } from '../../src/web/pages/onboarding/frame';
-import { startupMessage, type StartupStage } from '../../src/shared/desktop-startup';
-import { initializeFocusVisibility } from '../../src/web/lib/focus';
-import { StartupFeedback, type StartupFeedbackDesktop } from './feedback';
+import { StartupFeedback } from './feedback';
+import {
+  applyPreferences,
+  desktopBridge,
+  firstSetup,
+  parameters,
+  type Launcher,
+  type Status,
+  type WelcomeChoice,
+  type StartupState,
+} from './startup';
 import '../../src/web/theme.css';
 import '../../src/web/components/motion.css';
 import '../../src/web/components/setup-progress.css';
@@ -15,71 +23,11 @@ import '../../src/web/components/dialog.css';
 import '../../src/web/components/data-sharing.css';
 import '../../src/web/pages/onboarding/onboarding.css';
 import '../../src/web/pages/onboarding/steps/welcome.css';
+import './styles.css';
 
-type RuntimeStatus = {
-  phase?: string;
-  stage?: StartupStage;
-  message?: string;
-  error?: string;
-  details?: string;
-  progress?: number;
-  secondsLeft?: number;
-  needsWsl?: boolean;
-  needsRuntimeArchive?: boolean;
-  needsServerConnection?: boolean;
-};
-
-type Status = RuntimeStatus & {
-  remote?: boolean;
-  engineReady?: boolean;
-  windowError?: string;
-  unlockingKeys?: boolean;
-  platform?: string;
-  runtime?: RuntimeStatus;
-};
-
-type Preferences = {
-  theme: 'system' | 'light' | 'dark';
-  resolvedTheme?: 'light' | 'dark';
-};
-
-type WelcomeChoice = { usageData: boolean; continued: boolean };
-
-type Desktop = StartupFeedbackDesktop & {
-  ready?(): Promise<void>;
-  getSettings(): Promise<{ welcome?: WelcomeChoice }>;
-  saveSettings(change: { welcome: WelcomeChoice }): Promise<{ welcome?: WelcomeChoice }>;
-  status(): Promise<Status>;
-  getPreferences(): Promise<Preferences>;
-  getConnection(): Promise<{ url: string }>;
-  saveConnection(connection: { url: string; token: string } | null): Promise<void>;
-  openConnectionSettings(): Promise<void>;
-  closeConnectionSettings(): Promise<void>;
-  continueOnboarding(): Promise<void>;
-  prepare(options?: { retry: boolean }): Promise<Status>;
-  warmup?(): Promise<void>;
-  installWsl(): Promise<Status>;
-  showStartupLog(): Promise<void>;
-  importRuntime(): Promise<Status | undefined>;
-  onStatus(listener: (status: Status) => void): (() => void) | undefined;
-  onPreferences(listener: (preferences: Preferences) => void): (() => void) | undefined;
-};
-
-const desktop = (window as Window & { nodDesktop?: Desktop }).nodDesktop;
-const parameters = new URLSearchParams(location.search);
-const firstSetup = parameters.get('firstSetup') === 'true';
-document.documentElement.dataset.theme = window.matchMedia?.('(prefers-color-scheme: dark)').matches
-  ? 'dark'
-  : 'light';
-
-function applyPreferences(value: Preferences) {
-  document.documentElement.dataset.theme =
-    value.theme === 'system'
-      ? value.resolvedTheme ||
-        (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
-      : value.theme;
-}
-
+const desktop = desktopBridge();
+const selfHostGuide = 'https://nod.n8n.io/docs/deploy/self-host/';
+const cloudGuide = 'https://nod.n8n.io/docs/deploy/cloud-vm/';
 function OnboardingSetup() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -216,7 +164,25 @@ function ConnectionSetup() {
           }}
         >
           <h1>Connect to your server</h1>
-          <p>Use the same assistant in this app, your browser and your chat apps.</p>
+          <p>
+            A Nod server is a computer you host, such as a cloud VM or a Mac mini, that runs your
+            assistant.
+          </p>
+          <ul className="server-modes">
+            <li>
+              <strong>On this computer</strong>
+              <span>
+                Nod runs in this app. Tasks run only while Nod is on and this computer is awake.
+              </span>
+            </li>
+            <li>
+              <strong>On a server</strong>
+              <span>
+                Nod keeps running when this computer is off or asleep. Every device you connect
+                shares the same chats, files and connected apps.
+              </span>
+            </li>
+          </ul>
           <label htmlFor="server-address">Server address</label>
           <input
             id="server-address"
@@ -228,7 +194,12 @@ function ConnectionSetup() {
             spellCheck={false}
             required
             disabled={busy || loading}
+            aria-describedby="server-address-help"
           />
+          <p id="server-address-help" className="server-help">
+            Use the server’s HTTPS address. Through an SSH tunnel, use {'http://localhost:<port>'}{' '}
+            with the tunnel’s local port, 4310 by default.
+          </p>
           <label htmlFor="server-token">Authentication token</label>
           <PasswordInput
             id="server-token"
@@ -243,7 +214,8 @@ function ConnectionSetup() {
             aria-describedby="server-token-help"
           />
           <p id="server-token-help" className="server-help">
-            Enter your server’s NOD_AUTH_TOKEN. Nod saves it in your computer’s secure storage.
+            Find NOD_AUTH_TOKEN in the server’s .env file. Nod saves it in this computer’s secure
+            storage.
           </p>
           {error && (
             <p className="server-error" role="alert">
@@ -254,7 +226,20 @@ function ConnectionSetup() {
             {busy ? 'Connecting…' : 'Connect and restart app'}
           </button>
           <p className="server-help">
-            Your local chats and files are kept. You can switch back anytime.
+            {connected
+              ? 'Use this computer switches back to the local assistant on this computer, with its chats and files.'
+              : 'Your local assistant stays on this computer, with its chats and files. Nothing moves to the server. To switch back later, open Replay onboarding… and choose Change server, then Use this computer.'}
+          </p>
+          <p className="server-help">
+            Need a server?{' '}
+            <a className="ob-link" href={selfHostGuide} target="_blank" rel="noreferrer">
+              Host your own server
+            </a>{' '}
+            or{' '}
+            <a className="ob-link" href={cloudGuide} target="_blank" rel="noreferrer">
+              run Nod on a cloud VM
+            </a>
+            .
           </p>
           <div className="server-actions">
             <button
@@ -276,78 +261,21 @@ function ConnectionSetup() {
   );
 }
 
-function Startup() {
-  const [status, setStatus] = useState<Status>(() =>
-    !desktop
-      ? { phase: 'error', error: 'Open Nod to finish setup.' }
-      : parameters.has('unlocking')
-        ? { phase: 'starting', unlockingKeys: true, platform: parameters.get('unlocking')! }
-        : { phase: 'preparing' },
-  );
+function Startup({ state, launcher }: { state: StartupState; launcher: Launcher }) {
+  const { status, settingsError, welcome } = state;
+  const runtime = status.runtime;
   const [busy, setBusy] = useState(false);
   const [recovering, setRecovering] = useState(false);
   const [reportError, setReportError] = useState('');
-  const [settingsError, setSettingsError] = useState('');
-  const [welcome, setWelcome] = useState<WelcomeChoice | null>(null);
-  const currentWelcome = useRef<WelcomeChoice | null>(null);
-  const localChoiceSaved = useRef(false);
   const [welcomeStep, setWelcomeStep] = useState<'welcome' | 'waiting'>('welcome');
   const [handingOff, setHandingOff] = useState(false);
   const [welcomeError, setWelcomeError] = useState('');
   const pending = useRef(false);
   const recoveryPending = useRef(false);
 
-  function acceptWelcome(choice: WelcomeChoice) {
-    currentWelcome.current = choice;
-    setWelcome(choice);
-  }
-
   useEffect(() => {
-    if (!desktop) return;
-    let active = true;
-    let receivedStatus = false;
-    const stopStatus = desktop.onStatus((value) => {
-      receivedStatus = true;
-      if (active) setStatus(value);
-    });
-    const stopPreferences = desktop.onPreferences(applyPreferences);
-    void desktop.status().then(
-      (value) => {
-        if (active && !receivedStatus) setStatus(value);
-      },
-      () => {
-        if (active && !receivedStatus)
-          setStatus({ phase: 'error', error: 'Nod could not start. Try again.' });
-      },
-    );
-    void Promise.all([desktop.getPreferences(), desktop.getSettings()])
-      .then(([preferences, settings]) => {
-        if (!active) return;
-        applyPreferences(preferences);
-        if (firstSetup) {
-          localChoiceSaved.current = Boolean(settings.welcome);
-          acceptWelcome(settings.welcome ?? { usageData: true, continued: false });
-          void desktop.warmup?.().catch(() => {});
-        }
-      })
-      .catch(() => {
-        if (active) setSettingsError('Your saved settings could not be opened. Try again.');
-      });
-    return () => {
-      active = false;
-      stopStatus?.();
-      stopPreferences?.();
-    };
-  }, []);
-
-  useEffect(() => {
-    if (
-      welcomeStep !== 'waiting' ||
-      !status.engineReady ||
-      currentWelcome.current?.continued !== false
-    )
-      return;
-    void saveWelcome({ ...currentWelcome.current, continued: true }).catch(() => {});
+    if (welcomeStep !== 'waiting' || !status.engineReady || welcome?.continued !== false) return;
+    void saveWelcome({ ...welcome, continued: true }).catch(() => {});
   }, [welcomeStep, status.engineReady]);
 
   async function run(action: () => Promise<Status | void>) {
@@ -356,14 +284,16 @@ function Startup() {
     setRecovering(true);
     try {
       const value = await action();
-      if (value) setStatus(value);
+      if (value) launcher.update({ status: value });
     } catch (cause) {
-      setStatus((previous) => ({
-        ...previous,
-        phase: 'error',
-        unlockingKeys: false,
-        error: cause instanceof Error ? cause.message : 'Nod could not start. Try again.',
-      }));
+      launcher.update({
+        status: {
+          ...launcher.read().status,
+          phase: 'error',
+          unlockingKeys: false,
+          error: cause instanceof Error ? cause.message : 'Nod could not start. Try again.',
+        },
+      });
     } finally {
       recoveryPending.current = false;
       setRecovering(false);
@@ -378,15 +308,14 @@ function Startup() {
     if (choice.continued) setHandingOff(true);
     try {
       const saved = await desktop.saveSettings({ welcome: choice });
-      localChoiceSaved.current = true;
-      acceptWelcome(saved.welcome ?? choice);
+      launcher.update({ welcome: saved.welcome ?? choice, localChoiceSaved: true });
       if (choice.continued) await desktop.prepare();
     } catch (cause) {
       const message =
         cause instanceof Error ? cause.message : 'Your choice could not be saved. Try again.';
       setHandingOff(false);
       setWelcomeError(message);
-      if (choice.continued) setStatus({ phase: 'error', error: message });
+      if (choice.continued) launcher.update({ status: { phase: 'error', error: message } });
       throw cause;
     } finally {
       pending.current = false;
@@ -394,18 +323,9 @@ function Startup() {
     }
   }
 
-  if (status.phase === 'updating')
-    return (
-      <>
-        <div className="titlebar" aria-hidden="true" />
-        <SetupProgress
-          local={!status.remote}
-          title="Updating Nod…"
-          description="Nod reopens when it’s done."
-        />
-      </>
-    );
-
+  const working = busy || recovering;
+  const { failure, updating, content } = launcher.progressView(state, working);
+  if (updating) return <Progress updating {...content} />;
   if (
     firstSetup &&
     welcome &&
@@ -445,8 +365,7 @@ function Startup() {
               onBack={() => {}}
               onNext={() =>
                 void run(async () => {
-                  if (!currentWelcome.current) return;
-                  await saveWelcome({ ...currentWelcome.current, continued: false });
+                  await saveWelcome({ ...welcome, continued: false });
                   setWelcomeStep('waiting');
                   return desktop?.prepare();
                 })
@@ -462,47 +381,6 @@ function Startup() {
       </>
     );
 
-  const runtime = status.runtime;
-  const failure: RuntimeStatus | undefined = settingsError
-    ? { phase: 'error', error: settingsError }
-    : status.windowError
-      ? { phase: 'error', error: status.windowError }
-      : status.phase === 'error' || status.error
-        ? status
-        : runtime?.phase === 'error'
-          ? runtime
-          : undefined;
-  const active =
-    runtime && runtime.phase !== 'ready' && !['starting', 'ready'].includes(status.phase || '')
-      ? runtime
-      : status;
-  const unlocking = status.unlockingKeys && !failure;
-  const working = busy || recovering;
-  const error =
-    !working && failure
-      ? failure.error || failure.message || 'Nod could not start. Try again.'
-      : undefined;
-  const progress =
-    !failure &&
-    !unlocking &&
-    Number.isFinite(active.progress) &&
-    active.progress! >= 0 &&
-    active.progress! <= 1
-      ? active.progress
-      : undefined;
-  const description = unlocking
-    ? status.platform === 'darwin'
-      ? 'Nod uses your Mac’s Keychain to protect your saved connections. Allow access if macOS asks.'
-      : 'Nod uses your system’s secure storage to protect your saved connections.'
-    : working
-      ? firstSetup
-        ? 'Preparing your workspace and browser.'
-        : 'Opening your saved workspace.'
-      : error
-        ? 'Your progress is saved.'
-        : active.message ||
-          (firstSetup ? 'Preparing your workspace and browser.' : 'Opening your saved workspace.');
-
   const retry = () =>
     run(async () => {
       if (!desktop) return;
@@ -516,135 +394,130 @@ function Startup() {
           desktop.getSettings(),
         ]);
         applyPreferences(preferences);
-        if (firstSetup) {
-          localChoiceSaved.current = Boolean(settings.welcome);
-          acceptWelcome(settings.welcome ?? { usageData: true, continued: false });
-        }
-        setSettingsError('');
+        launcher.update({
+          settingsError: '',
+          ...(firstSetup && {
+            localChoiceSaved: Boolean(settings.welcome),
+            welcome: settings.welcome ?? { usageData: true, continued: false },
+          }),
+        });
       }
-      if (firstSetup && !localChoiceSaved.current) return;
+      if (firstSetup && !launcher.read().localChoiceSaved) return;
       return desktop.prepare({ retry: true });
     });
 
   return (
-    <>
-      <div className="titlebar" aria-hidden="true" />
-      <SetupProgress
-        local={!status.remote}
-        footer={
-          <button
-            className="server-entry"
-            type="button"
-            onClick={() => void desktop?.openConnectionSettings()}
-          >
-            Connect to a server
+    <Progress {...content} onConnect={() => void desktop?.openConnectionSettings()}>
+      {failure && desktop && (
+        <div className="recovery-actions">
+          <button type="button" disabled={working} onClick={() => void retry()}>
+            {working
+              ? 'Trying again…'
+              : failure.needsServerConnection
+                ? 'Reconnect to server'
+                : 'Try again'}
           </button>
-        }
-        title={
-          error
-            ? 'Nod needs another try'
-            : status.remote
-              ? 'Connecting to your server…'
-              : active.message || startupMessage(active.stage)
-        }
-        description={unlocking || error ? description : undefined}
-        error={error}
-        details={error ? failure?.details : undefined}
-        progress={progress}
-        secondsLeft={progress === undefined ? undefined : active.secondsLeft}
-      >
-        {failure && desktop && (
-          <div className="recovery-actions">
-            <button type="button" disabled={working} onClick={() => void retry()}>
-              {working
-                ? 'Trying again…'
-                : failure.needsServerConnection
-                  ? 'Reconnect to server'
-                  : 'Try again'}
-            </button>
-            {!failure.needsServerConnection && (
-              <button
-                type="button"
-                disabled={working}
-                onClick={() => {
-                  setReportError('');
-                  void desktop
-                    .openStartupFeedback()
-                    .catch((cause) =>
-                      setReportError(
-                        cause instanceof Error ? cause.message : 'The report form could not open.',
-                      ),
-                    );
-                }}
-              >
-                Report bug
-              </button>
-            )}
+          {!failure.needsServerConnection && (
             <button
               type="button"
               disabled={working}
-              onClick={() => void run(() => desktop.showStartupLog())}
+              onClick={() => {
+                setReportError('');
+                void desktop
+                  .openStartupFeedback()
+                  .catch((cause) =>
+                    setReportError(
+                      cause instanceof Error ? cause.message : 'The report form could not open.',
+                    ),
+                  );
+              }}
             >
-              Show startup log
+              Report bug
             </button>
-            {(failure.needsWsl || runtime?.needsWsl) && (
-              <button
-                type="button"
-                disabled={working}
-                onClick={() => void run(() => desktop.installWsl())}
-              >
-                Install WSL
-              </button>
-            )}
-            {(failure.needsRuntimeArchive || runtime?.needsRuntimeArchive) && (
-              <button
-                type="button"
-                disabled={working}
-                onClick={() =>
-                  void run(async () => {
-                    const result = await desktop.importRuntime();
-                    return result?.runtime?.phase === 'ready' ? desktop.prepare() : result;
-                  })
-                }
-              >
-                Choose runtime file
-              </button>
-            )}
-          </div>
-        )}
-        {reportError && (
-          <p className="ob-native-error" role="alert">
-            {reportError}
-          </p>
-        )}
-      </SetupProgress>
-    </>
+          )}
+          <button
+            type="button"
+            disabled={working}
+            onClick={() => void run(() => desktop.showStartupLog())}
+          >
+            Show startup log
+          </button>
+          {(failure.needsWsl || runtime?.needsWsl) && (
+            <button
+              type="button"
+              disabled={working}
+              onClick={() => void run(() => desktop.installWsl())}
+            >
+              Install WSL
+            </button>
+          )}
+          {(failure.needsStorage || runtime?.needsStorage) && (
+            <button
+              type="button"
+              disabled={working}
+              onClick={() => void run(() => desktop.chooseComputerDirectory())}
+            >
+              Choose folder
+            </button>
+          )}
+          {runtime?.needsComputerReset && (
+            <button
+              type="button"
+              disabled={working}
+              onClick={() => void run(() => desktop.resetComputer())}
+            >
+              Reset private computer…
+            </button>
+          )}
+          {(failure.needsRuntimeArchive || runtime?.needsRuntimeArchive) && (
+            <button
+              type="button"
+              disabled={working}
+              onClick={() =>
+                void run(async () => {
+                  const result = await desktop.importRuntime();
+                  return result?.runtime?.phase === 'ready' ? desktop.prepare() : result;
+                })
+              }
+            >
+              Choose runtime file
+            </button>
+          )}
+        </div>
+      )}
+      {reportError && (
+        <p className="ob-native-error" role="alert">
+          {reportError}
+        </p>
+      )}
+    </Progress>
   );
 }
 
-function Setup() {
-  const [feedbackOpen, setFeedbackOpen] = useState(false);
-  useEffect(() => {
-    void desktop?.ready?.();
-    return desktop?.onStartupFeedback?.(() => setFeedbackOpen(true));
-  }, []);
+function Setup({ state, launcher }: { state: StartupState; launcher: Launcher }) {
+  useEffect(() => launcher.ready(), [launcher]);
   const page =
     parameters.get('server') === 'true' ? (
       <ConnectionSetup />
     ) : parameters.get('onboarding') === 'true' ? (
       <OnboardingSetup />
     ) : (
-      <Startup />
+      <Startup state={state} launcher={launcher} />
     );
   return (
     <>
       {page}
-      {feedbackOpen && desktop && (
-        <StartupFeedback desktop={desktop} onClose={() => setFeedbackOpen(false)} />
+      {state.feedbackOpen && desktop && (
+        <StartupFeedback
+          desktop={desktop}
+          onClose={() => launcher.update({ feedbackOpen: false })}
+        />
       )}
     </>
   );
 }
 
-initializeFocusVisibility();
-createRoot(document.getElementById('root')!).render(<Setup />);
+export function mount(launcher: Launcher) {
+  const root = createRoot(document.getElementById('root')!);
+  return () => root.render(<Setup state={launcher.read()} launcher={launcher} />);
+}

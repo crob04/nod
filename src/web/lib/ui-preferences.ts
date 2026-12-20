@@ -1,9 +1,15 @@
 type UiPreference =
-  | 'nod.sidebar'
+  | 'nod.side-panel'
+  | 'nod.sidebar-width'
   | 'nod.chat-layout'
   | 'nod.artifact-width'
+  | 'nod.artifacts-view'
+  | 'nod.artifacts-sort'
+  | 'nod.trace-open'
+  | 'nod.trace-width'
   | `nod.feedback.discovery.${string}`
-  | `nod.feedback.report.${string}`;
+  | `nod.feedback.report.${string}`
+  | `nod.panel-first.${string}`;
 
 export function readUiPreference(key: UiPreference) {
   try {

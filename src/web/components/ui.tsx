@@ -1,118 +1,122 @@
 import * as React from 'react';
-import { Slot } from '@radix-ui/react-slot';
-import * as DialogPrimitive from '@radix-ui/react-dialog';
-import { cva, type VariantProps } from 'class-variance-authority';
-import { LoaderCircle, Search, X } from './icons';
-import { cn } from '../lib/utils';
-import { PasswordInput } from './password-input';
-import { Tooltip, type TooltipProps } from './tooltip';
+import { AlertDialog as AlertDialogPrimitive } from '@base-ui/react/alert-dialog';
+import { Dialog as DialogPrimitive } from '@base-ui/react/dialog';
+import { Popover } from '@base-ui/react/popover';
+import { Toggle as TogglePrimitive } from '@base-ui/react/toggle';
+import { ToggleGroup as ToggleGroupPrimitive } from '@base-ui/react/toggle-group';
+import { LoaderCircle, Search, X } from './common-icons';
+import { clsx as cn } from 'clsx';
+import { useUnmountOnClose } from './unmount-on-close';
+import { Button, Input } from './controls';
 
-const buttonVariants = cva('button', {
-  variants: {
-    variant: {
-      default: 'button-primary',
-      secondary: 'button-secondary',
-      ghost: 'button-ghost',
-      outline: 'button-outline',
-      destructive: 'button-destructive',
-    },
-    size: { default: 'button-default', sm: 'button-sm', icon: 'button-icon' },
-  },
-  defaultVariants: { variant: 'default', size: 'default' },
-});
+export { Button, Field, Input, Notice } from './controls';
 
-export function Button({
-  className,
-  variant,
-  size,
-  asChild = false,
-  title,
-  shortcut,
-  tooltipSide,
-  tooltipDelay,
-  ...props
-}: React.ComponentProps<'button'> &
-  VariantProps<typeof buttonVariants> & {
-    asChild?: boolean;
-    shortcut?: string;
-    tooltipSide?: TooltipProps['side'];
-    tooltipDelay?: number;
-  }) {
-  const Component = asChild ? Slot : 'button';
-  const control = (
-    <Component className={cn(buttonVariants({ variant, size }), className)} {...props} />
-  );
-  return (
-    <Tooltip content={title} shortcut={shortcut} side={tooltipSide} delay={tooltipDelay}>
-      {props.disabled && title && !asChild ? (
-        <span className="tooltip-disabled-trigger" tabIndex={0}>
-          {control}
-        </span>
-      ) : (
-        control
-      )}
-    </Tooltip>
-  );
-}
-
-interface FieldContext {
-  id: string;
-  label: string;
-  labelId: string;
-  hintId?: string;
-  setControlId(id: string): void;
-}
-const FieldLabelContext = React.createContext<FieldContext | undefined>(undefined);
-
-function fieldAttributes(props: React.AriaAttributes & { id?: string }, field?: FieldContext) {
+function useClosingRoot<Details>(
+  open: boolean | undefined,
+  onOpenChange: ((open: boolean, details: Details) => void) | undefined,
+) {
+  const actions = useUnmountOnClose(open);
   return {
-    id: props.id ?? field?.id,
-    'aria-labelledby':
-      props['aria-label'] !== undefined || props['aria-labelledby'] !== undefined
-        ? props['aria-labelledby']
-        : field?.labelId,
-    'aria-describedby':
-      [props['aria-describedby'], field?.hintId].filter(Boolean).join(' ') || undefined,
+    actionsRef: actions,
+    onOpenChange(next: boolean, details: Details) {
+      onOpenChange?.(next, details);
+      if (!next && !(details as { isCanceled?: boolean }).isCanceled) actions.current?.unmount();
+    },
   };
 }
 
-export const Input = React.forwardRef<
-  HTMLInputElement,
-  React.InputHTMLAttributes<HTMLInputElement>
->(({ className, ...props }, ref) => {
-  const field = React.useContext(FieldLabelContext);
-  const attributes = fieldAttributes(props, field);
-  React.useLayoutEffect(() => {
-    if (attributes.id) field?.setControlId(attributes.id);
-  }, [attributes.id, field?.setControlId]);
-  return props.type === 'password' ? (
-    <PasswordInput
-      ref={ref}
-      className={className}
-      {...props}
-      {...attributes}
-      revealLabel={field?.label}
-    />
-  ) : (
-    <input ref={ref} className={cn('input', className)} {...props} {...attributes} />
-  );
-});
-Input.displayName = 'Input';
-export const Dialog = DialogPrimitive.Root;
+export function Dialog({ onOpenChange, ...props }: DialogPrimitive.Root.Props) {
+  return <DialogPrimitive.Root {...props} {...useClosingRoot(props.open, onOpenChange)} />;
+}
+
+export function AlertDialog({ onOpenChange, ...props }: AlertDialogPrimitive.Root.Props) {
+  return <AlertDialogPrimitive.Root {...props} {...useClosingRoot(props.open, onOpenChange)} />;
+}
+
+export function PopoverRoot({ onOpenChange, ...props }: Popover.Root.Props) {
+  return <Popover.Root {...props} {...useClosingRoot(props.open, onOpenChange)} />;
+}
+
+export const AlertDialogTrigger = AlertDialogPrimitive.Trigger;
 export const DialogTrigger = DialogPrimitive.Trigger;
 export const DialogTitle = DialogPrimitive.Title;
 export const DialogDescription = DialogPrimitive.Description;
 export const DialogClose = DialogPrimitive.Close;
 
+function focusableFields(container: HTMLElement) {
+  return [...container.querySelectorAll<HTMLElement>('*')].filter(
+    (element) =>
+      element.tabIndex >= 0 &&
+      !element.matches(':disabled, input[type="hidden"]') &&
+      element.getClientRects().length > 0 &&
+      getComputedStyle(element).visibility !== 'hidden',
+  );
+}
+
+function focusField(element: HTMLElement | undefined) {
+  element?.focus({ preventScroll: true });
+  if (element instanceof HTMLInputElement) element.select();
+}
+
+export function focusFirstField(container: HTMLElement | null) {
+  if (!container) return true;
+  if (container.contains(document.activeElement)) return false;
+  const field = focusableFields(container).find((element) => element.tagName !== 'A');
+  if (!field) return container;
+  focusField(field);
+  return false;
+}
+
+export function keepFocusInside(event: React.KeyboardEvent<HTMLElement>) {
+  if (event.key !== 'Tab' || event.altKey || event.ctrlKey || event.metaKey) return;
+  const fields = focusableFields(event.currentTarget);
+  const edge = (event.shiftKey ? fields[0] : fields.at(-1)) ?? event.currentTarget;
+  if (document.activeElement !== edge) return;
+  event.preventDefault();
+  focusField(event.shiftKey ? fields.at(-1) : fields[0]);
+}
+
 export function DialogContent({
   className,
   children,
+  initialFocus,
   ...props
-}: React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content>) {
+}: Omit<DialogPrimitive.Popup.Props, 'className' | 'ref'> & { className?: string }) {
+  const popup = React.useRef<HTMLDivElement>(null);
+  const keepFocus = React.useCallback((element: HTMLDivElement | null) => {
+    popup.current = element;
+    if (!element) return;
+    const lost = (event: FocusEvent) => {
+      const target = event.target as Element;
+      queueMicrotask(() => {
+        if (
+          document.activeElement === document.body &&
+          element.isConnected &&
+          (!target.isConnected || !target.getClientRects().length)
+        )
+          element.focus({ preventScroll: true });
+      });
+    };
+    element.addEventListener('focusout', lost, true);
+    return () => element.removeEventListener('focusout', lost, true);
+  }, []);
   return (
-    <DialogPrimitive.Portal>
-      <DialogPrimitive.Overlay className="dialog-overlay" />
-      <DialogPrimitive.Content className={cn('dialog-content', className)} {...props}>
+    <DialogPrimitive.Portal className="dialog-portal">
+      <DialogPrimitive.Backdrop className="dialog-overlay" forceRender />
+      <DialogPrimitive.Popup
+        ref={keepFocus}
+        className={cn('dialog-content', className)}
+        initialFocus={(type) => {
+          const target =
+            typeof initialFocus === 'function'
+              ? initialFocus(type)
+              : typeof initialFocus === 'object'
+                ? initialFocus.current
+                : (initialFocus ?? true);
+          return target === true || target === null ? focusFirstField(popup.current) : target;
+        }}
+        {...props}
+      >
         {children}
         <DialogPrimitive.Close
           className="button button-ghost button-icon dialog-close"
@@ -120,54 +124,20 @@ export function DialogContent({
         >
           <X size={16} />
         </DialogPrimitive.Close>
-      </DialogPrimitive.Content>
+      </DialogPrimitive.Popup>
     </DialogPrimitive.Portal>
   );
 }
 
-export function Field({
-  label,
-  children,
-  hint,
-}: {
-  label: string;
-  children: React.ReactNode;
-  hint?: string;
-}) {
-  const id = React.useId();
-  const [controlId, setControlId] = React.useState(id);
-  const field = {
-    id,
-    label,
-    labelId: `${id}-label`,
-    hintId: hint ? `${id}-hint` : undefined,
-    setControlId,
-  };
-  let labelledControl = controlId;
-  const controls = React.Children.map(children, (child) => {
-    if (
-      !React.isValidElement<React.AriaAttributes & { id?: string }>(child) ||
-      !['input', 'select', 'textarea'].includes(String(child.type))
-    )
-      return child;
-    const attributes = fieldAttributes(child.props, field);
-    labelledControl = attributes.id!;
-    return React.cloneElement(child, attributes);
-  });
+const popoverCollisionAvoidance = { fallbackAxisSide: 'none' } as const;
+
+export function PopoverPositioner(props: Popover.Positioner.Props) {
   return (
-    <FieldLabelContext.Provider value={field}>
-      <div className="field">
-        <label id={field.labelId} htmlFor={labelledControl} className="field-label">
-          {label}
-        </label>
-        {controls}
-        {hint && (
-          <span id={field.hintId} className="field-hint">
-            {hint}
-          </span>
-        )}
-      </div>
-    </FieldLabelContext.Provider>
+    <Popover.Positioner
+      collisionPadding={0}
+      collisionAvoidance={popoverCollisionAvoidance}
+      {...props}
+    />
   );
 }
 
@@ -194,63 +164,23 @@ export function SearchField({
     </div>
   );
 }
-export function Switch({
-  className,
-  checked,
-  onCheckedChange,
-  ...props
-}: Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, 'onChange'> & {
-  checked: boolean;
-  onCheckedChange: (checked: boolean) => void;
-}) {
+const ToggleGroupValue = React.createContext<readonly string[]>([]);
+
+export function ToggleGroup<Value extends string>(props: ToggleGroupPrimitive.Props<Value>) {
   return (
-    <button
-      {...props}
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      className={cn('switch', className)}
-      onClick={(event) => {
-        props.onClick?.(event);
-        if (!event.defaultPrevented) onCheckedChange(!checked);
-      }}
-    >
-      <span />
-    </button>
+    <ToggleGroupValue.Provider value={props.value ?? []}>
+      <ToggleGroupPrimitive {...props} />
+    </ToggleGroupValue.Provider>
   );
 }
-export function Checkbox({ className, ...props }: React.InputHTMLAttributes<HTMLInputElement>) {
-  return <input {...props} type="checkbox" className={cn('checkbox', className)} />;
-}
 
-export function Notice({
-  children,
-  kind = 'error',
-  onDismiss,
-}: {
-  children: React.ReactNode;
-  kind?: 'error' | 'info' | 'success';
-  onDismiss?(): void;
-}) {
+export function Toggle<Value extends string>(props: TogglePrimitive.Props<Value>) {
+  const pressed = React.useContext(ToggleGroupValue);
   return (
-    <div
-      className={cn('notice', `notice-${kind}`, onDismiss && 'notice-dismissible')}
-      role={kind === 'error' ? 'alert' : 'status'}
-    >
-      {children}
-      {onDismiss && (
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          className="notice-dismiss"
-          aria-label="Dismiss notification"
-          onClick={onDismiss}
-        >
-          <X size={16} aria-hidden="true" />
-        </Button>
-      )}
-    </div>
+    <TogglePrimitive
+      {...props}
+      data-composite-item-active={props.value && pressed.includes(props.value) ? '' : undefined}
+    />
   );
 }
 

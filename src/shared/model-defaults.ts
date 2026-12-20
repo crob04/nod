@@ -7,11 +7,11 @@ export const agentModels: Partial<Record<ModelProvider, string>> = {
   baseten: 'moonshotai/Kimi-K3',
   cerebras: 'qwen-3.8-27b',
   'cloudflare-ai-gateway': 'gpt-6.1-sol',
-  'cloudflare-workers-ai': '@cf/moonshotai/kimi-k2.7-code',
+  'cloudflare-workers-ai': '@cf/zai-org/glm-5.3',
   deepseek: 'deepseek-flash',
   fireworks: 'accounts/fireworks/models/kimi-k3',
-  google: 'gemini-4-argon',
-  'google-vertex': 'gemini-4-argon',
+  google: 'gemini-4-hydrogen',
+  'google-vertex': 'gemini-4-hydrogen',
   groq: 'qwen/qwen3.8-27b',
   huggingface: 'moonshotai/Kimi-K3',
   'kimi-coding': 'k3',
@@ -26,6 +26,7 @@ export const agentModels: Partial<Record<ModelProvider, string>> = {
   opencode: 'gpt-6.1-sol',
   'opencode-go': 'kimi-k3',
   openrouter: 'openai/gpt-6.1-sol',
+  hostinger: 'default-hostinger',
   'qwen-token-plan': 'qwen3.8-max',
   'qwen-token-plan-cn': 'qwen3.8-max',
   'qwen-token-plan-individual': 'qwen3.8-max',
@@ -45,8 +46,10 @@ export const memoryModels: Partial<Record<ModelProvider, string>> = {
   openai: 'gpt-6-luna',
   anthropic: 'claude-haiku-5-5',
   openrouter: 'openai/gpt-6-luna',
+  hostinger: 'gpt-6-luna',
   google: 'gemini-3.8-flash',
   'google-vertex': 'gemini-3.8-flash',
+  bifrost: 'anthropic/claude-haiku-5-5',
   mistral: 'mistral-small-latest',
   opencode: 'gpt-6-luna',
   'vercel-ai-gateway': 'openai/gpt-6-luna',
@@ -63,10 +66,10 @@ export function defaultModel(provider: ModelProvider, models: ModelChoice[], met
   return models[0];
 }
 
-export function defaultEffort(provider: ModelProvider, model: ModelChoice): ModelEffort {
-  const preferred =
-    provider === 'google' || provider === 'google-vertex' || provider === 'ant-ling'
-      ? 'medium'
-      : 'high';
-  return model.efforts.includes(preferred) ? preferred : model.efforts[0];
+export function defaultEffort(model: ModelChoice): ModelEffort {
+  return (
+    (['medium', 'high', 'low'] as const).find((effort) => model.efforts.includes(effort)) ??
+    model.efforts.find((effort) => effort !== 'off') ??
+    model.efforts[0]
+  );
 }

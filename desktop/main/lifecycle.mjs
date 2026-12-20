@@ -14,23 +14,32 @@ export function startupErrorDetails(error, seen = new Set()) {
     .join('\n');
 }
 
+const computerResetCodes = ['NOD_COMPUTER_BOOT_STALLED', 'NOD_COMPUTER_DOCKER_UNAVAILABLE'];
+
+export const computerNeedsReset = (error) => computerResetCodes.includes(error?.code);
+
 export function createDesktopLifecycle({
+  openDatabase,
   prepareRuntime,
   stopRuntime,
+  replaceComputer,
   validateStart,
   startEngine,
   stopEngine,
   onRuntimeStatus,
+  onRuntime,
 }) {
+  let database;
+  let opened;
   let runtime;
-  let storage;
   let warming;
-  let starting;
+  let serving;
   let installing;
   let closing;
   let closed = false;
   let failure;
   let cleanupRequired = false;
+  let movedWaiters = [];
   let choose;
   const chosen = new Promise((resolve) => {
     choose = resolve;
@@ -39,6 +48,18 @@ export function createDesktopLifecycle({
 
   function checkOpen(signal) {
     if (closed || signal?.aborted) throw new Error('Nod is closing.');
+  }
+
+  function controlled() {
+    const controller = new AbortController();
+    controllers.add(controller);
+    return controller;
+  }
+
+  function aborted(signal) {
+    return new Promise((_, reject) =>
+      signal.addEventListener('abort', () => reject(new Error('Nod is closing.')), { once: true }),
+    );
   }
 
   function report(value) {
@@ -50,6 +71,8 @@ export function createDesktopLifecycle({
       secondsLeft: undefined,
       needsRuntimeArchive: false,
       needsWsl: false,
+      needsStorage: false,
+      needsComputerReset: false,
       ...value,
     });
   }
@@ -60,62 +83,72 @@ export function createDesktopLifecycle({
       phase: 'error',
       message: error.message,
       details: startupErrorDetails(error),
+      failure: error,
       needsRuntimeArchive: error.code === 'RUNTIME_ARCHIVE_REQUIRED',
       needsWsl: error.code === 'NOD_WSL_REQUIRED',
+      needsStorage: error.code === 'NOD_COMPUTER_STORAGE_FULL',
+      needsComputerReset: computerNeedsReset(error) && opened?.pendingMove === false,
     });
+    if (!closed) onRuntime?.({ error });
+  }
+
+  function storage(signal) {
+    database ??= openDatabase({ signal }).then(
+      (value) => (opened = value),
+      (error) => {
+        database = undefined;
+        throw error;
+      },
+    );
+    return database;
+  }
+
+  function moved() {
+    for (const resolve of movedWaiters.splice(0)) resolve();
   }
 
   function warmup({ retry = false } = {}) {
+    checkOpen();
+    void serve().catch((error) => {
+      if (!closed) runtimeFailure(error);
+    });
+    return computer({ retry });
+  }
+
+  function computer({ retry = false } = {}) {
     checkOpen();
     if (runtime) return Promise.resolve(runtime);
     if (warming) return warming;
     if (installing) return installing;
     if (failure && !retry) return Promise.reject(failure);
     failure = undefined;
-    const controller = new AbortController();
-    controllers.add(controller);
+    const controller = controlled();
     warming = Promise.resolve()
       .then(async () => {
+        const value = await storage(controller.signal);
         checkOpen(controller.signal);
         report({ message: 'Setting up Nod on this computer…' });
         const prepared = await prepareRuntime({
           signal: controller.signal,
-          onStorageReady: async (preparedStorage) => {
-            await Promise.race([
-              chosen,
-              new Promise((_, reject) =>
-                controller.signal.addEventListener(
-                  'abort',
-                  () => reject(new Error('Nod is closing.')),
-                  { once: true },
-                ),
-              ),
-            ]);
-            checkOpen(controller.signal);
-            await validateStart();
-            checkOpen(controller.signal);
-            await startEngine({
-              runtime: preparedStorage,
-              signal: controller.signal,
-              pending: true,
-            });
-            storage = preparedStorage;
-          },
-          onStatus: (value) =>
+          database: value,
+          onMoved: moved,
+          onStatus: (status) =>
             report({
-              message: typeof value === 'string' ? value : value.message,
-              stage: typeof value === 'object' ? (value.stage ?? 'computer') : 'computer',
-              progress: typeof value === 'object' ? value.progress : undefined,
-              secondsLeft: typeof value === 'object' ? value.secondsLeft : undefined,
+              message: typeof status === 'string' ? status : status.message,
+              stage: typeof status === 'object' ? (status.stage ?? 'computer') : 'computer',
+              progress: typeof status === 'object' ? status.progress : undefined,
+              secondsLeft: typeof status === 'object' ? status.secondsLeft : undefined,
             }),
         });
         runtime = prepared;
         checkOpen(controller.signal);
-        report({ phase: 'ready', stage: 'ready', message: 'Your local computer is ready.' });
-        return runtime;
+        report({ phase: 'ready', stage: 'ready', message: 'Your private computer is ready.' });
+        onRuntime?.({ environment: prepared.environment });
+        return prepared;
       })
       .catch((error) => {
-        if (error.code === 'NOD_RUNTIME_STOP_FAILED') cleanupRequired = true;
+        if ([error.code, error.cause?.code].includes('NOD_RUNTIME_STOP_FAILED'))
+          cleanupRequired = true;
         runtimeFailure(error);
         throw error;
       })
@@ -126,35 +159,48 @@ export function createDesktopLifecycle({
     return warming;
   }
 
+  function serve(options) {
+    checkOpen();
+    if (serving) return serving;
+    const controller = controlled();
+    serving = Promise.resolve()
+      .then(async () => {
+        const value = await storage(controller.signal);
+        checkOpen(controller.signal);
+        if (value.pendingMove) {
+          const waiting = new Promise((resolve) => movedWaiters.push(resolve));
+          await Promise.race([waiting, computer(options), aborted(controller.signal)]);
+          if (value.pendingMove) throw failure ?? new Error('Nod could not move your saved data.');
+        }
+        await Promise.race([chosen, aborted(controller.signal)]);
+        checkOpen(controller.signal);
+        await validateStart();
+        checkOpen(controller.signal);
+        await startEngine({ database: value, signal: controller.signal });
+      })
+      .finally(() => {
+        serving = undefined;
+        controllers.delete(controller);
+      });
+    return serving;
+  }
+
   function start(options) {
     checkOpen();
     choose();
-    if (starting) return starting;
-    const controller = new AbortController();
-    controllers.add(controller);
-    starting = Promise.resolve()
-      .then(async () => {
-        checkOpen(controller.signal);
-        await validateStart();
-        const prepared = await warmup(options);
-        checkOpen(controller.signal);
-        await validateStart();
-        checkOpen(controller.signal);
-        return startEngine({ runtime: prepared, signal: controller.signal });
-      })
-      .finally(() => {
-        starting = undefined;
-        controllers.delete(controller);
+    return validateStart()
+      .then(() => serve(options))
+      .then(() => {
+        if (!runtime && !warming && !installing && (!failure || options?.retry))
+          void computer(options).catch(() => {});
       });
-    return starting;
   }
 
   function install(installer, { warmup: prepare = true } = {}) {
     checkOpen();
-    if (warming || starting || installing || runtime)
+    if (warming || installing || runtime)
       throw new Error('Wait for Nod to finish its current setup step.');
-    const controller = new AbortController();
-    controllers.add(controller);
+    const controller = controlled();
     installing = Promise.resolve()
       .then(async () => {
         checkOpen(controller.signal);
@@ -171,7 +217,7 @@ export function createDesktopLifecycle({
         installing = undefined;
         controllers.delete(controller);
       })
-      .then(() => (prepare ? warmup({ retry: true }) : undefined));
+      .then(() => (prepare ? computer({ retry: true }) : undefined));
     return installing;
   }
 
@@ -180,15 +226,20 @@ export function createDesktopLifecycle({
     closed = true;
     for (const controller of controllers) controller.abort();
     closing = (async () => {
-      await Promise.allSettled([warming, starting, installing].filter(Boolean));
+      await Promise.allSettled([warming, serving, installing, database].filter(Boolean));
       try {
         await stopEngine();
       } finally {
-        if (runtime || storage) await (runtime || storage).close?.();
-        else if (cleanupRequired) await stopRuntime?.();
-        runtime = undefined;
-        storage = undefined;
-        cleanupRequired = false;
+        try {
+          if (runtime) await runtime.close?.();
+          else if (cleanupRequired) await stopRuntime?.();
+          runtime = undefined;
+          cleanupRequired = false;
+        } finally {
+          await opened?.close();
+          opened = undefined;
+          database = undefined;
+        }
       }
     })().catch((error) => {
       closing = undefined;
@@ -204,7 +255,106 @@ export function createDesktopLifecycle({
     install,
     close,
     get busy() {
-      return Boolean(warming || starting || installing);
+      return Boolean(warming || serving || installing);
     },
+    get computerBusy() {
+      return Boolean(warming || installing);
+    },
+    get savedDataOutsideComputer() {
+      return opened?.pendingMove === false;
+    },
+    async replaceComputer() {
+      checkOpen();
+      if (warming || installing) throw new Error('Wait for Nod to finish its current setup step.');
+      if (opened?.pendingMove !== false)
+        throw new Error(
+          'Nod can’t reset its private computer until your saved data has moved out of it.',
+        );
+      await replaceComputer();
+    },
+  };
+}
+
+export function startRuntimeWakeMonitor({
+  powerMonitor,
+  active,
+  checkHealth,
+  recover,
+  onError,
+  retryDelayMs = 1_000,
+}) {
+  let stopped = false;
+  let checking = false;
+  let resumePending = false;
+  let retryTimer;
+  let currentController;
+
+  const delay = (ms, signal) =>
+    new Promise((resolve) => {
+      if (signal.aborted) return resolve(false);
+      const onAbort = () => {
+        clearTimeout(retryTimer);
+        retryTimer = undefined;
+        resolve(false);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      retryTimer = setTimeout(() => {
+        signal.removeEventListener('abort', onAbort);
+        retryTimer = undefined;
+        resolve(true);
+      }, ms);
+      retryTimer.unref?.();
+    });
+
+  const run = async () => {
+    if (stopped || checking || !active()) return;
+    checking = true;
+    const controller = new AbortController();
+    currentController = controller;
+    try {
+      let lastError;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (stopped || controller.signal.aborted || !active()) return;
+        try {
+          await checkHealth(controller.signal);
+          return;
+        } catch (error) {
+          lastError = error;
+          if (attempt === 0) {
+            const waited = await delay(retryDelayMs, controller.signal);
+            if (!waited) return;
+          }
+        }
+      }
+      if (!stopped && !controller.signal.aborted && active()) {
+        await recover(lastError);
+      }
+    } catch (error) {
+      if (!stopped && !controller.signal.aborted) onError?.(error);
+    } finally {
+      if (currentController === controller) currentController = undefined;
+      checking = false;
+      if (resumePending && !stopped) {
+        resumePending = false;
+        void run();
+      }
+    }
+  };
+
+  const onResume = () => {
+    if (stopped || !active()) return;
+    if (checking) resumePending = true;
+    else void run();
+  };
+
+  powerMonitor.on('resume', onResume);
+  return () => {
+    stopped = true;
+    resumePending = false;
+    clearTimeout(retryTimer);
+    retryTimer = undefined;
+    currentController?.abort();
+    currentController = undefined;
+    powerMonitor.removeListener('resume', onResume);
   };
 }

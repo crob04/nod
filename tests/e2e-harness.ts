@@ -7,7 +7,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import type { fauxToolCall } from '@earendil-works/pi-ai/providers/faux';
 import pg from 'pg';
+import { IntegrationConnectionError } from '../src/ports/integrations.ts';
 
 type Part = { type: string; text?: string; name?: string; arguments?: Record<string, unknown> };
 type Entry = { role: string; content: string | Part[]; stopReason?: string };
@@ -25,6 +27,14 @@ export type NodState = {
   threadId: string;
   messages: NodMessage[];
   tasks: NodTask[];
+  bots: Array<{
+    id: string;
+    name: string;
+    job: string;
+    status: string;
+    question: string | null;
+    lastMessage: { text: string } | null;
+  }>;
   turns: Array<{ id: string; status: string; error: string | null }>;
 };
 
@@ -51,17 +61,30 @@ const requestData = (text: string) => {
   }
 };
 
-function scriptedReply(messages: Entry[]) {
+function scriptedReply(messages: Entry[]): {
+  hold?: string;
+  fail?: string;
+  call?: { name: string; arguments: Parameters<typeof fauxToolCall>[1] };
+  text?: string;
+} {
   const finished = messages.findLastIndex(
-    (entry) => entry.role === 'assistant' && entry.stopReason === 'stop',
+    (entry) =>
+      entry.role === 'assistant' && ['stop', 'aborted', 'error'].includes(entry.stopReason ?? ''),
   );
   const current = messages.slice(finished + 1);
   let task: { id: string } | undefined;
+  let bot: { id: string; name: string } | undefined;
+  let bots: Array<{ name: string }> = [];
+  let note = '';
   let background = false;
   const pending: OwnerRequest[] = [];
-  for (const entry of current) {
+  for (const [index, entry] of messages.entries()) {
     if (entry.role !== 'user') continue;
     const data = requestData(textOf(entry));
+    if (data?.bot && typeof data.bot === 'object') bot = data.bot as { id: string; name: string };
+    if (Array.isArray(data?.bots)) bots = data.bots as Array<{ name: string }>;
+    note = /Yours is (team\/[\w-]+\.md)/.exec(textOf(entry))?.[1] ?? note;
+    if (index <= finished) continue;
     const text = data?.currentInstruction;
     const id = data?.messageId ?? data?.currentMessageId;
     if (data?.task && typeof data.task === 'object') task = data.task as { id: string };
@@ -79,8 +102,122 @@ function scriptedReply(messages: Entry[]) {
     name: 'codemode',
     arguments: { code: `await tools.${name}(${JSON.stringify(args)});` },
   });
+  const said = pending.map((request) => request.text).join(' / ');
+  const usedBotTool = calls.some((call) => call.includes('tools.bot('));
+  const results = () =>
+    current
+      .filter((entry) => entry.role === 'toolResult')
+      .map(textOf)
+      .join(' ');
+  if (!task && !background) {
+    if (said.startsWith('fail:')) return { fail: said };
+    const probe = /^seen: (\S+)$/.exec(said);
+    if (probe) {
+      const needle = [...probe[1]!].reverse().join('');
+      const places = new Set<string>();
+      messages.forEach((entry, index) => {
+        const text = textOf(entry);
+        if (!text.includes(needle)) return;
+        const fields = Object.entries(requestData(text) ?? {}).filter(([, value]) =>
+          JSON.stringify(value).includes(needle),
+        );
+        const names = fields.length ? fields.map(([field]) => field) : [entry.role];
+        for (const name of names) places.add(`${index > finished ? 'now' : 'past'}.${name}`);
+      });
+      return { text: `Seen: ${places.size ? [...places].sort().join(' ') : 'no'}` };
+    }
+    const direct = /^call: (\w+) (\{.*\})$/.exec(said);
+    if (direct)
+      return calls.some((call) => call.includes(`tools.${direct[1]}(`))
+        ? { text: `Result: ${results()}` }
+        : {
+            call: {
+              name: 'codemode',
+              arguments: {
+                code: `try { console.log(JSON.stringify(await tools.${direct[1]}(${direct[2]}))); } catch (error) { console.log(String(error?.message ?? error)); }`,
+              },
+            },
+          };
+    if (said.startsWith('remember:'))
+      return calls.some((call) => call.includes('memory_learn'))
+        ? { text: `Remembered: ${results()}` }
+        : {
+            call: {
+              name: 'codemode',
+              arguments: {
+                code: `try { console.log(JSON.stringify(await tools.memory({ action: 'memory_learn', args: {} }))); } catch (error) { console.log(String(error?.message ?? error)); }`,
+              },
+            },
+          };
+  }
+  if (bot && !task && !background && !said.startsWith('task:')) {
+    const steer = /^steer: ([0-9a-f-]{36})$/.exec(said);
+    if (steer)
+      return calls.some((call) => call.includes('\\"reply\\"'))
+        ? { text: `Steer: ${results()}` }
+        : { call: tool('task', { action: 'reply', ids: [steer[1]] }) };
+    const rename = /^rename yourself: (.+)$/.exec(said);
+    if (rename && !usedBotTool)
+      return { call: tool('bot', { action: 'update', id: bot.id, name: rename[1] }) };
+    const schedule = /^schedule: (.+)$/.exec(said);
+    if (schedule)
+      return calls.some((call) => call.includes('schedule_create'))
+        ? { text: `Scheduled ${schedule[1]}` }
+        : {
+            call: tool('nod', {
+              action: 'schedule_create',
+              args: {
+                title: schedule[1],
+                prompt: schedule[1],
+                kind: 'once',
+                runAt: new Date(Date.now() + 2_000).toISOString(),
+                timeZone: 'UTC',
+              },
+            }),
+          };
+    return {
+      hold: pending.find((request) => request.text.startsWith('hold:'))?.text,
+      text: `${bot.name}: ${said} | note ${note} | bots ${bots.map(({ name }) => name).join(',')}`,
+    };
+  }
+  const make = /^make bot: (\w+) \| (.+)$/.exec(said);
+  if (make)
+    return usedBotTool
+      ? { text: `Made ${make[1]} | note ${note}` }
+      : {
+          call: tool('bot', {
+            action: 'create',
+            name: make[1],
+            job: make[2],
+            model: { connectionId: randomUUID(), modelId: 'scripted', effort: 'medium' },
+          }),
+        };
   if (task) {
     const instruction = pending.map((request) => request.text).join(' / ');
+    if (instruction.includes('pause-all') && !calls.some((call) => call.includes('schedule_pause')))
+      return {
+        call: {
+          name: 'codemode',
+          arguments: {
+            code: `const ids = new Set();
+const walk = (node) => {
+  if (typeof node === 'string') {
+    const start = node.search(/[[{]/);
+    const end = Math.max(node.lastIndexOf(']'), node.lastIndexOf('}'));
+    if (start >= 0 && end > start) {
+      try { walk(JSON.parse(node.slice(start, end + 1))); } catch {}
+    }
+  } else if (Array.isArray(node)) node.forEach(walk);
+  else if (node && typeof node === 'object') {
+    if (typeof node.id === 'string' && String(node.title).startsWith('Synthetic')) ids.add(node.id);
+    Object.values(node).forEach(walk);
+  }
+};
+walk(await tools.nod({ action: 'schedule_list', args: {} }));
+for (const id of ids) await tools.nod({ action: 'schedule_pause', args: { id } });`,
+          },
+        },
+      };
     if (!calls.some((call) => call.includes('\\"action\\":\\"finish\\"')))
       return {
         hold: pending.find((request) => request.text.includes('hold:'))?.text,
@@ -93,6 +230,94 @@ function scriptedReply(messages: Entry[]) {
       };
     return { text: `Done: ${instruction}` };
   }
+  const gmailCheck =
+    background && pending.findLast(({ text }) => text.includes('Check fixture Gmail.'));
+  if (gmailCheck) {
+    const requestCalls = current
+      .filter((entry) => entry.role === 'assistant')
+      .flatMap((entry) => (Array.isArray(entry.content) ? entry.content : []));
+    if (
+      gmailCheck.text.includes('Open a task card first.') &&
+      !calls.some((call) => call.includes('\\"start\\"'))
+    )
+      return {
+        call: tool('task', {
+          action: 'start',
+          title: 'Synthetic Gmail check',
+          message: 'Checking fixture Gmail.',
+          doneWhen: 'The fixture inbox is checked',
+          now: 'Working',
+        }),
+      };
+    if (!requestCalls.some((part) => part.name === 'apps'))
+      return {
+        call: {
+          name: 'apps',
+          arguments: { action: 'SEARCH_TOOLS', args: { query: 'GMAIL_GET_PROFILE' } },
+        },
+      };
+    if (gmailCheck.text.includes('Use the fixture page if Gmail is unavailable.')) {
+      if (!requestCalls.some((part) => part.name === 'nod_tool_search'))
+        return {
+          call: { name: 'nod_tool_search', arguments: { query: 'nod_browser' } },
+        };
+      if (!requestCalls.some((part) => part.name === 'nod_browser'))
+        return {
+          call: { name: 'nod_browser', arguments: { action: 'open', url: 'https://example.com/' } },
+        };
+      if (
+        current.some(
+          (entry) => entry.role === 'toolResult' && textOf(entry).includes('Fixture page'),
+        )
+      )
+        return {
+          call: {
+            name: 'send_message',
+            arguments: {
+              text: gmailCheck.text.includes('Keep the result quiet.')
+                ? ''
+                : 'Checked the fallback page.',
+              intent: 'final',
+              scheduleCompleted: true,
+            },
+          },
+        };
+    }
+    if (!requestCalls.some((part) => part.name === 'send_message'))
+      return {
+        call: {
+          name: 'send_message',
+          arguments: {
+            text: current.some(
+              (entry) => entry.role === 'toolResult' && textOf(entry).includes('HTTP 503'),
+            )
+              ? 'The connection service blocked the Gmail check.'
+              : 'Checked fixture Gmail.',
+            intent: 'final',
+          },
+        },
+      };
+    return { text: '' };
+  }
+  const tracked = pending
+    .map((request) => /track: ([^\n]+)/.exec(request.text)?.[1]?.trim())
+    .find(Boolean);
+  if (background && tracked && !calls.some((call) => call.includes('\\"start\\"')))
+    return {
+      call: tool('task', {
+        action: 'start',
+        title: tracked,
+        message: `Tracking ${tracked}.`,
+        doneWhen: 'The scripted result is reported',
+        now: 'Working',
+        ...(tracked.includes('wait:')
+          ? { waitingFor: [{ who: 'Synthetic CI', via: 'GitHub' }] }
+          : {}),
+        ...(tracked.includes('check:')
+          ? { nextCheck: new Date(Date.now() + 3_600_000).toISOString() }
+          : {}),
+      }),
+    };
   if (background)
     return calls.some((call) => call.includes('send_message'))
       ? { text: '' }
@@ -131,7 +356,12 @@ function scriptedReply(messages: Entry[]) {
   const answers = pending
     .filter((request) => !request.text.startsWith('task:'))
     .map((request) => `Answer: ${request.text}`);
-  return { text: answers.join('\n') };
+  return {
+    hold: pending.find(
+      (request) => request.text.startsWith('task:') && request.text.includes('linger:'),
+    )?.text,
+    text: answers.join('\n'),
+  };
 }
 
 async function waitForGate(path: string, signal?: AbortSignal) {
@@ -157,6 +387,8 @@ async function serve() {
     { createIntegrationFixture },
     { accessKey },
     { fakeComputer, fakeWorkspace },
+    { createModelTraces },
+    { capturePiModelCall },
   ] = await Promise.all([
     import('../src/server/composition.ts'),
     import('../src/providers/pi/index.ts'),
@@ -166,6 +398,8 @@ async function serve() {
     import('../scripts/e2e-fixtures.ts'),
     import('../src/server/access.ts'),
     import('./runtime-fixtures.ts'),
+    import('../src/server/traces.ts'),
+    import('../src/providers/pi/traces.ts'),
   ]);
   const workspacePath = join(directory, 'workspace');
   await mkdir(workspacePath, { recursive: true });
@@ -174,15 +408,99 @@ async function serve() {
     throw new Error('Speech is not part of the scripted harness.');
   };
   const integration = createIntegrationFixture(`http://localhost:${port}`, () => {});
+  const outage = process.env.NOD_E2E_APP_OUTAGE;
+  if (outage === 'session')
+    integration.provider.createSession = async () => {
+      throw new IntegrationConnectionError('unavailable', 'session', 503, 'service_unavailable');
+    };
+  if (outage === 'search' || outage === 'search-once') {
+    const createSession = integration.provider.createSession.bind(integration.provider);
+    let refused = false;
+    integration.provider.createSession = async (...args) => {
+      const session = await createSession(...args);
+      return {
+        ...session,
+        search: async (...query: Parameters<typeof session.search>) => {
+          if (outage === 'search-once' && refused) return session.search(...query);
+          refused = true;
+          throw new IntegrationConnectionError(
+            'unavailable',
+            'session',
+            503,
+            outage === 'search' ? 'security_service_unavailable' : 'service_unavailable',
+          );
+        },
+      };
+    };
+  }
+  const checker = {
+    id: 'scripted-checker',
+    configured: true,
+    async curate(request: { task: string; input: object }) {
+      const input = request.input as {
+        purpose?: string;
+        action?: { name?: string };
+        userMessages?: Array<{ text: string; canAuthorize?: boolean }>;
+      };
+      if (request.task !== 'review') return undefined;
+      if (input.purpose === 'confirmation')
+        return { text: 'Confirm this action?', action: 'Confirm', decline: 'Cancel' };
+      if (!input.action) return undefined;
+      const said = input.userMessages ?? [];
+      const asks = {
+        NOD_schedule_pause: /^pause my synthetic/i,
+        NOD_bot_create: /^make bot:/i,
+        NOD_bot_update: /^rename yourself:/i,
+        NOD_schedule_create: /^schedule:/i,
+      }[input.action.name ?? ''];
+      const index = asks
+        ? said.findLastIndex((message) => message.canAuthorize !== false && asks.test(message.text))
+        : -1;
+      return index >= 0
+        ? { run: true, source: `message:${index}`, because: said[index]!.text }
+        : { run: false };
+    },
+  };
+  const memory = {
+    id: 'scripted-memory',
+    configured: true,
+    async curate(request: { task: string; input: object }) {
+      const input = request.input as { current?: { m: number; text: string } };
+      const fact = /^remember: (.+)$/.exec(input.current?.text ?? '')?.[1];
+      if (request.task !== 'remember' || !fact) return { ops: [] };
+      return {
+        ops: [
+          {
+            op: 'add',
+            sensitive: false,
+            area: 'about',
+            slug: fact
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, '-')
+              .replace(/^-|-$/g, '')
+              .slice(0, 40),
+            text: fact,
+            fact: { kind: 'fact', entities: [] },
+            m: [input.current!.m],
+            quote: fact,
+          },
+        ],
+      };
+    },
+  };
+  const traces = createModelTraces();
   const application = await createApplication(
     {
+      traces,
       agent: createPiAgent({
+        traces,
         provider: 'openai',
         apiKey: 'scripted',
         sessionRoot: join(directory, '.local', 'sessions'),
         createSession: async (options) => {
           const result = await createAgentSession(options);
-          result.session.agent.streamFunction = (_model, request, streamOptions) => {
+          result.session.agent.streamFunction = (model, request, streamOptions) => {
+            const startedAt = new Date().toISOString();
             const stream = createAssistantMessageEventStream();
             void (async () => {
               const next = scriptedReply(request.messages as Entry[]);
@@ -192,11 +510,27 @@ async function serve() {
                 stream.push({ type: 'error', reason: 'aborted', error: aborted });
                 return;
               }
+              if (next.fail) {
+                stream.push({
+                  type: 'error',
+                  reason: 'error',
+                  error: fauxAssistantMessage('', {
+                    stopReason: 'error',
+                    errorMessage: `Scripted failure for ${next.fail}`,
+                  }),
+                });
+                return;
+              }
               const message = next.call
                 ? fauxAssistantMessage([fauxToolCall(next.call.name, next.call.arguments)], {
                     stopReason: 'toolUse',
                   })
                 : fauxAssistantMessage(next.text!, { stopReason: 'stop' });
+              capturePiModelCall(
+                traces,
+                { model, context: request, message, startedAt },
+                { source: 'agent' },
+              );
               stream.push({ type: 'start', partial: message });
               stream.push({
                 type: 'done',
@@ -218,9 +552,12 @@ async function serve() {
         }),
       }),
       integrations: integration.provider,
+      scheduledReadRetryDelayMs: () => 50,
       speech: { id: 'disabled', configured: false, synthesize: unavailable },
       keyStore: { id: 'scripted', configured: true, getKey: async () => key },
       model: { provider: 'openai', name: 'scripted', configured: true },
+      ...(process.env.NOD_E2E_CHECKER === '1' ? { onboardingCurator: checker } : {}),
+      ...(process.env.NOD_E2E_MEMORY === '1' ? { memoryCurator: memory } : {}),
     },
     { heartbeat: false },
   );
@@ -236,7 +573,14 @@ async function freePort() {
   return port;
 }
 
-export async function startNod() {
+export async function startNod(
+  options: {
+    checker?: boolean;
+    memory?: boolean;
+    nodeEnv?: string;
+    appOutage?: 'session' | 'search' | 'search-once';
+  } = {},
+) {
   const base = new URL(process.env.TEST_DATABASE_URL!);
   const suffix = randomUUID().replaceAll('-', '').slice(0, 16);
   const schema = `e2e_${suffix}`;
@@ -266,7 +610,10 @@ export async function startNod() {
         DATABASE_URL: database.href,
         PGBOSS_SCHEMA: bossSchema,
         PORT: String(port),
-        NODE_ENV: 'test',
+        NODE_ENV: options.nodeEnv ?? 'test',
+        ...(options.checker ? { NOD_E2E_CHECKER: '1' } : {}),
+        ...(options.memory ? { NOD_E2E_MEMORY: '1' } : {}),
+        ...(options.appOutage ? { NOD_E2E_APP_OUTAGE: options.appOutage } : {}),
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -331,13 +678,14 @@ export async function startNod() {
     api: call,
     query,
     state,
-    async send(text: string, options: { replyTo?: string } = {}) {
+    async send(text: string, options: { replyTo?: string; botId?: string } = {}) {
       const { threadId } = await state();
       return call<{ turnId: string; messageId: string }>('POST', '/api/messages', {
         text,
         threadId,
         clientMessageId: randomUUID(),
         ...(options.replyTo ? { replyToMessageId: options.replyTo } : {}),
+        ...(options.botId ? { botId: options.botId } : {}),
       });
     },
     async release(text: string) {
@@ -370,6 +718,7 @@ export async function startNod() {
       );
     },
     stopAll: () => call('POST', '/api/thread/stop', {}),
+    stopBot: (botId: string) => call('POST', '/api/thread/stop', { botId }),
     stopTask: (id: string) => call('POST', `/api/tasks/${id}/stop`, {}),
     async crash() {
       const exited = new Promise((done) => child!.once('exit', done));

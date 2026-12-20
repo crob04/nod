@@ -136,6 +136,7 @@ export async function createPayments(
     ALTER TABLE vault_payments ADD COLUMN IF NOT EXISTS card_version text;
     ALTER TABLE vault_payments ADD COLUMN IF NOT EXISTS browser_id text;
     CREATE INDEX IF NOT EXISTS vault_payments_owner ON vault_payments(owner_id,created_at DESC);
+    CREATE INDEX IF NOT EXISTS vault_payments_pending ON vault_payments(owner_id,created_at) WHERE status='pending';
   `);
   const site = (origin: string) => new URL(origin).host;
   const money = (row: Pick<Row, 'amount_minor' | 'currency'>) =>
@@ -270,7 +271,7 @@ export async function createPayments(
         payment: payment(row),
       },
     );
-    return `The private payment operation did not finish. Card details or the payment may have reached ${site(row.origin)}. Check the order and payment status. Do not repeat this operation.`;
+    return `The private payment operation did not finish. Card details or the payment may have reached ${site(row.origin)}.${error.detail ? ` ${error.detail}` : ''} Check the order and payment status. Do not repeat this operation.`;
   }
 
   async function open(id: string, scope: { threadId?: string; turnId?: string }) {

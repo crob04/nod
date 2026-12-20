@@ -17,9 +17,10 @@ import {
   type VaultSecretName,
 } from './vault-item-form';
 import { VaultBackButton, VaultEntryIcon, VaultSurface, VaultTitle } from './vault-surface';
+import { useSettingsDraft } from './settings-drafts';
 import {
+  AlertDialog,
   Button,
-  Dialog,
   DialogContent,
   DialogDescription,
   DialogTitle,
@@ -60,7 +61,7 @@ export function VaultDetails({
   visible?: boolean;
   autoFocus?: boolean;
   backLabel: string;
-  onClose(): void;
+  onClose(): boolean | void;
   onSaved(entry: VaultListEntry): void;
   onDeleted(id: string): void;
   children?: React.ReactNode | ((details: VaultEntryDetails) => React.ReactNode);
@@ -197,23 +198,35 @@ export function VaultDetails({
     setEditing(false);
   }
 
+  useSettingsDraft(`vault-edit-${entry.id}`, {
+    changes:
+      editing && dirty && details
+        ? [{ label: 'Vault', before: details.label, after: 'Unsaved edits' }]
+        : [],
+    busy: saving,
+    save: persist,
+    discard: discardChanges,
+  });
+
   async function saveChanges(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (
-      !details ||
-      saving ||
-      deleting ||
-      !active.current ||
-      !event.currentTarget.reportValidity() ||
-      !hasChanges(event.currentTarget, details)
-    )
-      return;
-    const data = new FormData(event.currentTarget);
+    await persist();
+  }
+
+  async function persist() {
+    const form = editForm.current;
+    if (!details || saving || deleting || !active.current || !form) return false;
+    if (!hasChanges(form, details)) {
+      discardChanges();
+      return true;
+    }
+    if (!form.reportValidity()) return false;
+    const data = new FormData(form);
     const expiry = isCard ? parseCardExpiry(data.get('expiry')) : null;
     if (isCard && !expiry) {
       setError('Enter an expiry date as MM / YYYY.');
       editForm.current?.querySelector<HTMLInputElement>('input[name="expiry"]')?.focus();
-      return;
+      return false;
     }
     const username = String(data.get('username') ?? '');
     const cardholder = String(data.get('cardholder') ?? '');
@@ -265,7 +278,7 @@ export function VaultDetails({
       });
       body = '';
       const updated = await pending;
-      if (!current()) return;
+      if (!current()) return false;
       if (
         updated.id !== entry.id ||
         updated.kind !== details.kind ||
@@ -282,6 +295,7 @@ export function VaultDetails({
       setEditing(false);
       setNotice(isCard ? 'Card updated.' : 'Login updated.');
       onSaved(updated.kind === 'card' ? updated : { ...updated, username });
+      return true;
     } catch (error) {
       if (current())
         setError(
@@ -291,6 +305,7 @@ export function VaultDetails({
               ? 'This card could not be updated. Try again.'
               : 'This login could not be updated. Try again.',
         );
+      return false;
     } finally {
       body = '';
       if (current()) {
@@ -441,7 +456,7 @@ export function VaultDetails({
       return;
     }
     hideSecrets();
-    onClose();
+    return onClose();
   }
 
   function startEditing(field = 'label') {
@@ -632,7 +647,7 @@ export function VaultDetails({
           Delete {item}
         </button>
       )}
-      <Dialog
+      <AlertDialog
         open={deleting}
         onOpenChange={(open) => {
           if (!open && !saving) {
@@ -643,11 +658,8 @@ export function VaultDetails({
       >
         <DialogContent
           className="vault-confirm"
-          onOpenAutoFocus={(event) => {
-            event.preventDefault();
-            footer.current?.querySelector<HTMLButtonElement>('button')?.focus();
-          }}
-          onCloseAutoFocus={(event) => event.preventDefault()}
+          initialFocus={() => footer.current?.querySelector<HTMLButtonElement>('button') ?? true}
+          finalFocus={false}
         >
           <DialogTitle>Delete this {item}?</DialogTitle>
           <DialogDescription>{removal}</DialogDescription>
@@ -668,7 +680,7 @@ export function VaultDetails({
             </Button>
           </div>
         </DialogContent>
-      </Dialog>
+      </AlertDialog>
     </VaultSurface>
   );
 }

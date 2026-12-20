@@ -17,9 +17,22 @@ let pendingFeedback = false;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 let pendingFocus;
 ipcRenderer.on('nod:focus-message', (_event, value) => {
-  if (value !== null && (!value || !uuid.test(value.threadId) || !uuid.test(value.messageId)))
+  if (
+    value !== null &&
+    (!value ||
+      !uuid.test(value.threadId) ||
+      !uuid.test(value.messageId) ||
+      (value.botId !== undefined && !uuid.test(value.botId)))
+  )
     return;
-  const target = value === null ? null : { threadId: value.threadId, messageId: value.messageId };
+  const target =
+    value === null
+      ? null
+      : {
+          threadId: value.threadId,
+          messageId: value.messageId,
+          ...(value.botId ? { botId: value.botId } : {}),
+        };
   if (focusListeners.size === 0) pendingFocus = target;
   else for (const listener of focusListeners) listener(target);
 });
@@ -37,8 +50,27 @@ ipcRenderer.on('nod:navigate', (_event, path) => {
 });
 
 ipcRenderer.on('nod:feedback:open', () => {
-  if (!feedbackListeners.size) pendingFeedback = true;
-  else for (const listener of feedbackListeners) listener();
+  if (!feedbackListeners.size) {
+    pendingFeedback = true;
+    return;
+  }
+  ipcRenderer.send('nod:feedback:opened');
+  for (const listener of feedbackListeners) listener();
+});
+
+ipcRenderer.on('nod:check-responsiveness', () => {
+  const acknowledge = (evidence) => {
+    requestAnimationFrame(() => ipcRenderer.send('nod:renderer-responsive', evidence));
+  };
+  const input = (event) => {
+    if (!event.isTrusted) return;
+    window.removeEventListener('keydown', input, true);
+    window.removeEventListener('pointerdown', input, true);
+    acknowledge('input');
+  };
+  window.addEventListener('keydown', input, true);
+  window.addEventListener('pointerdown', input, true);
+  acknowledge('frame');
 });
 
 const remote = process.argv.includes('--nod-remote');
@@ -52,6 +84,10 @@ const localRuntime = remote
         return () => ipcRenderer.removeListener('nod:status', receive);
       },
       prepare: (options) => invoke('nod:prepare', options),
+      installWsl: () => invoke('nod:runtime:install-wsl'),
+      importRuntime: () => invoke('nod:runtime:import'),
+      chooseComputerDirectory: () => invoke('nod:runtime:choose-folder'),
+      resetComputer: () => invoke('nod:runtime:reset-computer'),
       setup: () => invoke('nod:setup:get'),
       completePreferences: () => invoke('nod:setup:preferences'),
       reconcileSetup: () => invoke('nod:setup:reconcile'),
@@ -119,6 +155,7 @@ contextBridge.exposeInMainWorld('nodDesktop', {
     feedbackListeners.add(listener);
     if (pendingFeedback) {
       pendingFeedback = false;
+      ipcRenderer.send('nod:feedback:opened');
       listener();
     }
     return () => feedbackListeners.delete(listener);

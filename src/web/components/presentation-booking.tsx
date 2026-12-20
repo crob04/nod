@@ -1,7 +1,20 @@
+import './presentation-booking.css';
 import { useState, type ReactNode } from 'react';
-import type { Presentation } from '../../shared/presentation';
+import { Collapsible } from '@base-ui/react/collapsible';
+import { reviewCount, type Presentation } from '../../shared/presentation';
 import { useArtifactDrawer } from './artifact-context';
-import { ArrowUpRight, CalendarClock, ExternalLink, Maximize2 } from './icons';
+import { ArrowUpRight, CalendarClock, ChevronDown, ExternalLink, Maximize2 } from './icons';
+import { Toggle, ToggleGroup } from './ui';
+
+const priceLabel = /price|fare|cost|total|cena|preis|prix|precio|prezzo/i;
+
+function hostOf(url: string) {
+  try {
+    return new URL(url).hostname.replace(/^www\./, '');
+  } catch {
+    return null;
+  }
+}
 
 type BookingVisual = Extract<Presentation, { type: 'booking' }>;
 type Venue = Omit<
@@ -58,14 +71,17 @@ function VenuePhotos({
         {action}
       </div>
       {photos.length > 1 && (
-        <div className="booking-photo-picker" role="group" aria-label={`Photos of ${name}`}>
+        <ToggleGroup
+          className="booking-photo-picker"
+          aria-label={`Photos of ${name}`}
+          value={[String(active)]}
+          onValueChange={([value]) => value && setActive(Number(value))}
+        >
           {photos.map((item, index) => (
-            <button
-              type="button"
+            <Toggle
               key={`${item.artifactId}-${index}`}
+              value={String(index)}
               aria-label={`Photo ${index + 1}: ${item.alt}`}
-              aria-pressed={active === index}
-              onClick={() => setActive(index)}
             >
               {failed.has(item.artifactId) ? (
                 <span>{index + 1}</span>
@@ -77,16 +93,23 @@ function VenuePhotos({
                   onError={() => setFailed((current) => new Set([...current, item.artifactId]))}
                 />
               )}
-            </button>
+            </Toggle>
           ))}
-        </div>
+        </ToggleGroup>
       )}
     </div>
   );
 }
 
 function VenueCard({ venue, action }: { venue: Venue; action?: ReactNode }) {
+  const [open, setOpen] = useState(false);
   const hasPhotos = Boolean(venue.photos?.length);
+  const first = venue.facts.findIndex((fact) => priceLabel.test(fact.label));
+  const price = first > 1 ? first : -1;
+  const summary = venue.facts.filter((_, index) => index < 2 || index === price);
+  const rest = venue.facts.filter((_, index) => index >= 2 && index !== price);
+  const more = rest.length > 0 || Boolean(venue.notes?.length) || Boolean(venue.rating);
+  const host = venue.url ? hostOf(venue.url) : null;
   const labels = {
     option: 'Not booked',
     pending: 'Pending confirmation',
@@ -94,7 +117,12 @@ function VenueCard({ venue, action }: { venue: Venue; action?: ReactNode }) {
     cancelled: 'Cancelled',
   };
   return (
-    <section className="booking-summary" aria-label={venue.name}>
+    <Collapsible.Root
+      className="booking-summary"
+      render={<section aria-label={venue.name} />}
+      open={open}
+      onOpenChange={setOpen}
+    >
       <div className="booking-content">
         <div className="booking-name">
           <div className="booking-title">
@@ -110,7 +138,7 @@ function VenueCard({ venue, action }: { venue: Venue; action?: ReactNode }) {
         </div>
         <div className="booking-overview">
           <dl className="booking-facts">
-            {venue.facts.map((fact, index) => (
+            {summary.map((fact, index) => (
               <div key={index}>
                 <dt>{fact.label}</dt>
                 <dd>{fact.value}</dd>
@@ -126,60 +154,80 @@ function VenueCard({ venue, action }: { venue: Venue; action?: ReactNode }) {
             />
           )}
         </div>
-        {venue.rating && (
-          <div className="booking-review">
-            <a
-              href={venue.rating.url}
-              target="_blank"
-              rel="noopener noreferrer"
-              referrerPolicy="no-referrer"
-            >
-              <span className="booking-rating">
-                <strong>{venue.rating.value}</strong>
-                <span>/{venue.rating.scale}</span>
-              </span>
-              <span className="booking-rating-source">
-                <strong>{venue.rating.sourceLabel}</strong>
-                {venue.rating.count !== undefined && (
-                  <span>
-                    {venue.rating.count.toLocaleString()}{' '}
-                    {venue.rating.count === 1 ? 'review' : 'reviews'}
-                  </span>
-                )}
-              </span>
-              <ExternalLink size={14} aria-hidden="true" />
-            </a>
-            {venue.rating.summary && (
-              <p className="booking-review-summary">{venue.rating.summary}</p>
+        {more && (
+          <Collapsible.Panel className="booking-details">
+            {rest.length > 0 && (
+              <dl className="booking-facts">
+                {rest.map((fact, index) => (
+                  <div key={index}>
+                    <dt>{fact.label}</dt>
+                    <dd>{fact.value}</dd>
+                  </div>
+                ))}
+              </dl>
             )}
-          </div>
+            {venue.rating && <Rating rating={venue.rating} />}
+            {venue.notes && venue.notes.length > 0 && (
+              <div className="booking-notes">
+                <ul aria-label="Booking notes">
+                  {venue.notes.map((note, index) => (
+                    <li key={index}>{note}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </Collapsible.Panel>
         )}
-        {venue.notes && venue.notes.length > 0 && (
-          <div className="booking-notes">
-            <ul aria-label="Booking notes">
-              {venue.notes.map((note, index) => (
-                <li key={index}>{note}</li>
-              ))}
-            </ul>
-          </div>
-        )}
-        {venue.url && (
+        {(venue.url || more) && (
           <div className="booking-actions">
-            <a
-              className="booking-link"
-              href={venue.url}
-              target="_blank"
-              rel="noopener noreferrer"
-              referrerPolicy="no-referrer"
-            >
-              {venue.status === 'option' ? 'View details' : 'View booking'}
-              <ArrowUpRight size={16} aria-hidden="true" />
-            </a>
-            {action}
+            <div className="booking-buttons">
+              {venue.url && (
+                <a
+                  className="booking-check"
+                  href={venue.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  referrerPolicy="no-referrer"
+                >
+                  {venue.status === 'option'
+                    ? host
+                      ? `Check on ${host}`
+                      : 'Check on the site'
+                    : 'View booking'}
+                  <ArrowUpRight size={16} aria-hidden="true" />
+                </a>
+              )}
+              {more && (
+                <Collapsible.Trigger className="booking-more">
+                  {open ? 'Hide details' : 'See details'}
+                  <ChevronDown size={14} aria-hidden="true" />
+                </Collapsible.Trigger>
+              )}
+            </div>
+            {venue.url && action}
           </div>
         )}
       </div>
-    </section>
+    </Collapsible.Root>
+  );
+}
+
+function Rating({ rating }: { rating: NonNullable<Venue['rating']> }) {
+  return (
+    <div className="booking-review">
+      <a href={rating.url} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">
+        <span className="booking-rating">
+          <strong>{rating.value}</strong>
+          <span>/{rating.scale}</span>
+        </span>
+        <span className="booking-rating-source">
+          <strong>{rating.sourceLabel}</strong>
+          {rating.count !== undefined && <span>{reviewCount(rating.count)}</span>}
+        </span>
+        <ExternalLink size={14} aria-hidden="true" />
+      </a>
+      {rating.summary && <p className="booking-review-summary">{rating.summary}</p>}
+    </div>
   );
 }
 

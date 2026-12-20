@@ -3,6 +3,8 @@ import type { TaskSuggestions } from './onboarding';
 import type { TrustBecause } from './trust';
 import type { AnswerChoices } from './answer-choices';
 import type { ModelIssue, ModelSelection, WorkKind } from './models';
+import type { Bot } from './bots';
+import type { ArtifactType } from './attachment-kind';
 export type TurnStatus = 'queued' | 'running' | 'succeeded' | 'waiting' | 'failed' | 'cancelled';
 export interface Artifact {
   id: string;
@@ -11,6 +13,17 @@ export interface Artifact {
   size: number;
   url: string;
   source?: 'browser_screenshot' | 'sticker' | 'sticker-preview' | 'location' | 'contact';
+  version?: { id: string; version: number; title: string; type: ArtifactType };
+}
+export interface ArtifactVersion {
+  version: number;
+  createdAt: string;
+  artifact: Artifact;
+}
+export interface ArtifactEntry extends ArtifactVersion {
+  id: string;
+  title: string;
+  type: ArtifactType;
 }
 export type MessageReaction = string;
 export type AgentReactionResult =
@@ -20,6 +33,9 @@ export type AgentReactionResult =
       reason: 'already_reacted' | 'unavailable' | 'unsupported' | 'delivery_failed';
     };
 export interface Message {
+  speakerBotId?: string | null;
+  speakerName?: string | null;
+  mentions?: BotMention[] | null;
   id: string;
   role: 'user' | 'assistant';
   text: string;
@@ -38,9 +54,20 @@ export interface Message {
   answerChoices?: AnswerChoices;
   answerChoicesPending?: boolean;
   choiceAnswer?: { choiceIds: string[]; text?: string };
+  interaction?: {
+    id: string;
+    status: 'open' | 'selected' | 'fulfilled' | 'superseded' | 'expired' | 'cancelled';
+    selectedOptionIds?: string[];
+    validUntil?: string;
+  };
   approval?: MessageApproval;
   cardAnswer?: true;
+  cardChoice?: true;
+  retryable?: boolean;
   work?: { kind: 'task' | 'schedule'; id: string; title: string; turnId?: string };
+  scheduleId?: string;
+  passed?: true;
+  botId?: string | null;
 }
 export type ApprovalState = 'pending' | 'working' | 'done' | 'declined' | 'expired' | 'uncertain';
 export interface MessageApproval {
@@ -54,6 +81,7 @@ export interface MessageApproval {
   fields?: Array<{ label: string; value: string }>;
   body?: string;
   bodyCut?: true;
+  cardQuestion?: string;
 }
 export interface SubmitMessageResponse {
   threadId: string;
@@ -67,7 +95,8 @@ export interface SubmitMessageResponse {
 export interface VerificationRequest {
   id: string;
   turnId: string;
-  kind: 'otp' | 'payment';
+  kind: 'payment';
+  botId?: string | null;
 }
 export interface Turn {
   id: string;
@@ -77,10 +106,12 @@ export interface Turn {
   createdAt: string;
   finishedAt?: string | null;
   error?: string | null;
+  botId?: string | null;
 }
 export interface Activity {
   turnId: string;
   taskId: string | null;
+  botId?: string | null;
   title: string | null;
   step: string | null;
   site: string | null;
@@ -190,35 +221,6 @@ export interface VaultImportResult {
   authenticatorKeys: number;
 }
 
-export interface VaultSession {
-  kind: 'session';
-  id: string;
-  label: string;
-  origin: string;
-  url: string;
-  state: 'pending' | 'saved' | 'needs_sign_in' | 'disconnecting';
-  checkedAt?: string;
-}
-export interface CredentialRequest {
-  id: string;
-  turnId: string;
-  origin: string;
-  label: string;
-  kind: 'identifier' | 'password' | 'otp' | 'method';
-  methods?: { id: string; label: string }[];
-  fields?: { kind: 'identifier' | 'password' | 'otp'; selector: string; label: string }[];
-  status: 'pending' | 'entering' | 'uncertain' | 'filled' | 'expired';
-  notEntered?: boolean;
-  savedEntries?: (VaultLoginEntry & { username: string })[];
-  username?: string;
-  passwordManager?: { name: string; account?: string };
-}
-export interface PasswordManagerLogin {
-  id: string;
-  title: string;
-  username: string;
-  website: string;
-}
 export interface Connection {
   canReconnect?: boolean;
   canRename?: boolean;
@@ -241,7 +243,6 @@ export interface Connection {
   description?: string;
   supportsTriggers?: boolean;
   accessPaths?: Array<{ id: string; kind: 'http' | 'mcp' | 'browser' | 'cli'; endpoint: string }>;
-  browserState?: 'pending' | 'saved' | 'needs_sign_in' | 'disconnecting';
   checkedAt?: string;
   browserUrl?: string;
 }
@@ -269,9 +270,11 @@ export interface Configuration {
   conversationResetEnabled: boolean;
 }
 export interface AppState {
+  eventRevision?: string;
   chatRecovery?: { turnId: string };
   chatClearedAt?: string;
   tasks?: Task[];
+  bots?: Bot[];
   threadId: string;
   hasEarlierMessages?: boolean;
   hiddenMessageCount?: number;
@@ -283,7 +286,16 @@ export interface AppState {
   messages: Message[];
   turns: Turn[];
   activity?: Activity[];
+  phoneOffer?: PhoneOffer;
+  sleepNotice?: true;
   configuration: Configuration;
+}
+export type PhoneOfferTrigger = 'schedule' | 'first_answer';
+export interface PhoneOffer {
+  turnId?: string;
+  messageId?: string;
+  trigger?: PhoneOfferTrigger;
+  channels: ChannelProvider[];
 }
 export interface MessageHistoryPage {
   messages: Message[];
@@ -301,7 +313,14 @@ export interface TaskWait {
   who: string;
   via: string;
 }
+export type BotMention = { botId: string; name: string; offset: number; displayOffset?: number };
 export interface Task {
+  delegation?: {
+    messageId: string;
+    resultId: string | null;
+    name: string;
+    parentId: string | null;
+  };
   id: string;
   title: string;
   doneWhen: string;
@@ -310,6 +329,7 @@ export interface Task {
   status: TaskStatus;
   question: string | null;
   questionMessageId?: string | null;
+  finishMessageId?: string | null;
   browserHandoff?: boolean;
   waitingFor: TaskWait[];
   nextCheck: string | null;
@@ -322,6 +342,7 @@ export interface Task {
   revision?: number;
   appliedRevision?: number;
   model?: ModelSelection | null;
+  botId?: string | null;
   work?: WorkKind;
   scheduleModel?: ModelSelection;
 }
@@ -356,10 +377,12 @@ export interface Schedule {
   runAt: string | null;
   timeZone: string;
   enabled: boolean;
+  needsInstruction?: boolean;
   revision: number;
   nextRun: string | null;
   lastRun: ScheduleRun | null;
   activeRun: {
+    runId: string;
     turnId: string;
     status: 'queued' | 'running' | 'waiting';
     questionMessageId: string | null;
@@ -368,6 +391,8 @@ export interface Schedule {
   watch: string[] | null;
   model: ModelSelection | null;
   monthlyUsd: number | null;
+  runUsd: number | null;
+  botId?: string | null;
 }
 export type ScheduleObservation = {
   sourceUrl: string;
@@ -388,6 +413,8 @@ export interface ScheduleRun {
   messageId: string | null;
   messagePreview: string | null;
   messageText: string | null;
+  attachmentMessageId: string | null;
+  quiet?: boolean;
   costUsd?: number | null;
 }
 export interface ScheduleHistory {
@@ -423,6 +450,8 @@ export interface ChannelLinkStatus {
     | 'failed';
   qr?: string;
   expiresAt?: string;
+  rescan?: boolean;
+  linkedAt?: string;
   accountHandle?: string;
   accountName?: string;
   error?: string;
@@ -434,14 +463,12 @@ export interface ChannelSetupSummary {
   accountName?: string;
   accountHandle?: string;
   mode?: 'polling' | 'webhook' | 'linked';
-  linkMode?: 'bot' | 'self-chat';
   connectionState?: ChannelLinkStatus['state'];
   webhookStatus?: 'registered' | 'manual_setup' | 'registration_pending';
   webhookUrl?: string;
   pairedUser?: string;
   pairedUsername?: string;
   allowedUserId?: string;
-  pairingCandidate?: { id: string; name: string; username?: string };
   pairingExpiresAt?: string;
 }
 export interface PaymentRequest {

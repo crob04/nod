@@ -1,10 +1,10 @@
 {
-  "version": "0.9.1",
-  "previousTag": "nod-v0.9.0",
-  "source": "71a46bf5499efd6e24a5a8d33dd2d4b8a92f3079",
-  "highlights": "## ✋ Nod asks less\n\nNod now aims to ask only before steps that commit you to something. That means sending, posting, booking, paying, deleting or changing your account. Searching, comparing, picking dates or passengers and filling in forms go ahead without a question.\n\nTry telling Nod: “Find the cheapest flight from Berlin to Lisbon next Friday for two adults. Don’t book anything.” Nod searches and reports back. It asks before it books or pays.\n\nWant a check first? Say “ask me before you send it.” Nod shows you the exact action and waits for your yes.\n\n## 📅 See what your schedules are doing\n\nOpen a scheduled run to see its current activity and completed steps. Each completed step appears once.\n\n## Also in this release\n\n- **Telegram:** Approve or decline requests with buttons in Telegram.\n- **Models:** When a provider rejects your key, Nod asks you to reconnect. Failed connections keep the service’s reason.\n- **Connections:** Rename custom MCP connections.\n- **Chat:** Paste a link over selected text to turn it into a link.\n- **Startup help:** Send a startup report even when chat cannot open.\n- **Privacy:** Bug reports mask more personal details. Review the report before you send it.\n- **Mac updates:** Update checks wait until an update already in progress finishes.",
+  "version": "0.11.1",
+  "previousTag": "nod-v0.11.0",
+  "source": "4dd67a43b4e5440431589ecda1382ad3b49ea576",
+  "highlights": "## 📱 Message Nod from your phone\n\nAfter your first answer in the main chat, Nod can offer to connect WhatsApp or Telegram. Choose a service to start setup. Select **Not now** to skip the offer and connect later in **Channels**.\n\n## Remove a Nod from Settings\n\nOpen a Nod’s **Settings** tab and select **Remove** at the bottom. Review what will change before you confirm. Removing a Nod stops its work and deletes its schedules. You keep its workspace files and saved notes.\n\n## Also in this release\n\n- **Schedules** with incomplete instructions now pause. Open **Scheduled**, check the instructions and save them before you resume.\n- **Long requests** can continue past 30 minutes while Nod makes progress. Each request has a four-hour limit.\n- **Setup** can replace a partial download when the server sends the full file. On Windows, Nod can unpack your private computer on the drive you chose.\n- **Browser pages** open while images load. On a phone or tablet, tap the page to open the keyboard.\n- **WhatsApp** can finish pairing after a reconnect. WhatsApp and Telegram can then send replies that were waiting.",
   "video": {
-    "url": "https://github.com/user-attachments/assets/18835c1c-118f-41a8-91c5-f93cac6cc871",
-    "releaseSha256": "c080d28500d1d3a8be116dd54383bf93adb8ebbad0d23df165743e1a59e18d55"
+    "url": "https://github.com/user-attachments/assets/adc868c1-af5b-4de0-b0cd-4fee4ad77274",
+    "releaseSha256": "eea64f6536b0b446986ce7465c444c715b88c42f8365ee05103bc341f824bc41"
   }
 }

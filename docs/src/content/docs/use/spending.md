@@ -11,7 +11,7 @@ Nod itself doesn't charge you. Your model provider bills you for the requests No
 
 ## See your spending
 
-Open **Usage** in the sidebar (⌘5 in the Mac app, Ctrl+5 in the Windows or Linux app).
+Open **Settings > Usage** (⌘5 in the Mac app, Ctrl+5 in the Windows or Linux app).
 
 - **The sentence at the top.** With an API model selected, this month's API spending and your monthly limit. Select the total to inspect spending or the limit to change it. With a ChatGPT plan selected, it says your usage comes from that plan.
 - **The list.** Your requests and Nod's runs, sign-ins and card submissions, grouped by day. Each row shows the request, when it ran, where it came from, such as **Schedule**, **Activity check** or **Task Nod started**, and what it changed, such as _Gmail: send email_ or _Change a schedule_. A source check that found nothing to prepare says so, and a task's planned check reads **Checked on** with the task's name.
@@ -19,7 +19,7 @@ Open **Usage** in the sidebar (⌘5 in the Mac app, Ctrl+5 in the Windows or Lin
 
 Workspace commands appear once in the log, with the command and its status. Select one to open its saved output. Running and interrupted commands are included. The log loads output only when you open the command. See [Watch Nod's commands](/use/workspace/#watch-nods-commands).
 
-The on-screen list and opened logs show times in your computer's current time zone. The time zone saved in **Settings → General** still controls CSV exports, schedules, quiet hours and the monthly spending period.
+The on-screen list and opened logs show times in your computer's current time zone. The time zone saved in **Settings → General** still controls CSV exports, schedules, quiet hours and the monthly spending period. If the database does not recognize the saved time zone, Nod uses UTC for spending limits, usage reports and chat history date filters. The saved time zone does not change.
 
 With a ChatGPT plan selected, Usage hides cost amounts, forecasts and monthly limit controls, including amounts on older API requests. Their logs still show the recorded models. With an API model selected, recorded API costs are visible again; plan usage stays labeled separately and its API-price estimate is never shown as a charge. A run that used both shows its recorded API cost, marked **API**.
 
@@ -31,9 +31,9 @@ Sign-ins and card submissions open the saved Vault item when it is still availab
 
 To review or change [standing instructions](/trust/approvals/#standing-instructions), [rules](/trust/approvals/#your-rules) or task check-ins, ask Nod in chat.
 
-Chat messages don't include cost or action receipts. Review spending and app actions in **Usage**. On **Scheduled**, an enabled recurring schedule shows its projected monthly cost once there's priced usage to base it on, and its details show its runs and their recorded costs. A new schedule's projection uses your other schedules' recent runs, your recent tasks, your recent requests, or the request that set it up, until it has finished runs of its own. When Nod creates a recurring schedule or changes its timing, its reply states the projection. Plan usage and unpriced runs have no recorded cost amount. If you switch a schedule from a ChatGPT plan to a priced API model, its forecast uses recorded tokens. A run with an unknown supporting charge, such as a review, cannot be used for the forecast.
+Chat messages don't include cost or action receipts. Review spending and app actions in **Usage**. On **Scheduled**, an enabled recurring schedule shows its projected cost a month and a run once there's priced usage to base it on, and its details show its runs and their recorded costs. A new schedule's projection uses your other schedules' recent runs, your recent tasks, your recent requests, or the request that set it up, until it has finished runs of its own. The cost a run is the median of the runs it uses, so one unusual run does not move it much. The cost a month is the cost a run times the number of runs in 30 days. When Nod creates a recurring schedule or changes its timing, its reply states both. Plan usage and unpriced runs have no recorded cost amount. If you switch a schedule from a ChatGPT plan to a priced API model, its forecast uses recorded tokens. A run with an unknown supporting charge, such as a review, cannot be used for the forecast.
 
-With an API model selected, select this month's total to see a chart and a forecast, such as "On track for $12.40". It also says how much was background work: source checks, schedules and tasks Nod started, plus work that runs outside any of them, such as email checks, memory upkeep and writing style. Point to or select a day on the chart to see that day’s spend and the total so far. You can also focus the chart and use the arrow keys. Every app action is recorded, reads included.
+With an API model selected, select this month's total to see a chart and a forecast, such as "On track for $12.40". It also says how much was background work: source checks, schedules and tasks Nod started, plus work that runs outside any of them, such as email checks, memory upkeep, writing style and task, schedule and new-bot ideas. Point to or select a day on the chart to see that day’s spend and the total so far. You can also focus the chart and use the arrow keys. Every app action is recorded, reads included.
 
 Model and schedule forecasts reuse the cost of the main model requests when the model and its recorded rates match the current choice. If the rates changed or were never saved, Nod prices those recorded tokens at the current rates, including long-context tiers. Supporting model work, such as reviews or memory updates, contributes its recorded charge or API-price estimate. A model whose catalog lists zero token rates can still have supporting costs.
 
@@ -41,21 +41,23 @@ A schedule forecast cannot use a run if a successful model request has no known 
 
 Older cache writes without a saved duration use the standard cache-write rate. The usage record combines text and audio tokens, which have different input rates. Native audio forecasts therefore need matching recorded rates. The original amounts are available in Usage and schedule history.
 
-To spend less on work you don't watch, choose a lighter model for schedules or for work Nod starts on its own. See [Models for each kind of work](/connect/models/#models-for-each-kind-of-work).
+To spend less on work you don't watch, choose a lighter model for schedules and work Nod starts on its own. See [Models for each kind of work](/connect/models/#models-for-each-kind-of-work).
 
 ## How each model is priced
 
 How Nod counts usage depends on how you pay for the model.
 
-| You use                                                                                                            | Pricing                                      | Monthly limit | Task check-ins       |
-| ------------------------------------------------------------------------------------------------------------------ | -------------------------------------------- | ------------- | -------------------- |
-| A paid model through an API key or a cloud account, such as OpenAI, Anthropic, OpenRouter or Amazon Bedrock        | Estimated API cost                           | Counts        | Counts               |
-| A ChatGPT plan                                                                                                     | API-price estimate of what your plan covered | Doesn't count | Counts at API prices |
-| A model with no price, such as an [OpenAI-compatible server](/connect/local-models/), a free model or a token plan | **No price**                                 | Doesn't count | Doesn't count        |
+| You use                                                                                                     | Pricing                                      | Monthly limit | Task check-ins       |
+| ----------------------------------------------------------------------------------------------------------- | -------------------------------------------- | ------------- | -------------------- |
+| A paid model through an API key or a cloud account, such as OpenAI, Anthropic, OpenRouter or Amazon Bedrock | Estimated API cost                           | Counts        | Counts               |
+| A ChatGPT plan                                                                                              | API-price estimate of what your plan covered | Doesn't count | Counts at API prices |
+| An OpenAI-compatible model with **Custom** pricing                                                          | Estimate using your rates                    | Counts        | Counts               |
+| An OpenAI-compatible model you marked **Free / included**                                                   | $0                                           | Doesn't count | Doesn't count        |
+| A model with no known price                                                                                 | **No price**                                 | Doesn't count | Doesn't count        |
 
 If Nod cannot save usage for a completed model request, voice reply, or transcription, it keeps the result and holds the unsaved usage in memory. Nod tries to save it before another model request, voice reply, or transcription. If that save fails, the new request stops. Saving usage again does not repeat completed work or an app action. If Nod restarts before it saves the usage, that usage can be lost from Usage and monthly-limit accounting.
 
-Costs are Nod's estimates from each model's API price. Your provider's bill is the final word. Any request whose API price Nod doesn't know shows **No price**, on a ChatGPT plan too, as does a voice reply or transcription without a known price.
+Costs are Nod's estimates from each model's API price. When OpenRouter reports what it charged for a request, Nod records that amount instead, because the price depends on which provider OpenRouter used. Your provider's bill is the final word. Any request whose API price Nod doesn't know shows **No price**, on a ChatGPT plan too, as does a voice reply or transcription without a known price.
 
 ## Set a monthly limit
 
@@ -63,7 +65,7 @@ Nod sets a $200 monthly limit when you finish setup. If you set up Nod before it
 
 To change it:
 
-1. Select an API model and open **Usage**.
+1. Select an API model and open **Settings > Usage**.
 2. In the sentence at the top, select **no monthly limit**, or your current limit.
 3. Enter an amount in US dollars, from $1 up, and select **Save**.
 
@@ -102,9 +104,15 @@ In **Usage**, select the preparation allowance to change it. You can also say "S
 
 The allowance covers email privacy checks, source reviews, the observer, and tasks Nod starts from those changes. Plan usage counts toward preparation only at a known positive API-price estimate. A plan request without a known price does not start. Plan usage does not count toward the normal monthly spending limit. Your chat requests, schedules, and tasks keep their normal limits.
 
-Nod reserves an estimated maximum before each model request. Parallel requests share the same allowance. A request that cannot fit does not start. Usage shows held funds when the final cost is not yet recorded. An unknown model price blocks automatic preparation. All-zero prices also block it, because those values can mean that the price is unknown. While a model it would use has no price, preparation doesn't start, and **Settings → Notifications** names that model. To turn it back on, choose a priced model in **Settings → Models**. Automatic preparation cannot generate speech. Request audio in chat.
+Nod reserves an estimated maximum before each model request. Parallel requests share the same allowance. A request that cannot fit does not start. Usage shows held funds when the final cost is not yet recorded.
 
-Conservative bounds can pause preparation before its recorded spending reaches the allowance. Preparation can continue next month, or after you raise the allowance. Your normal monthly limit and task check-ins still apply.
+Automatic preparation won't start if any model it needs has an unknown price. Nod treats automatic rates of all zeros as unknown. **Settings → Notifications** names the model. Choose a priced model in **Settings → Models** or [set the price for an OpenAI-compatible model](/connect/local-models/#set-a-models-price). **Custom** rates count toward the allowance. Requests to a model you confirm as **Free / included** cost $0 and don't use the allowance. Preparation still stops while it is paused or after the allowance is reached.
+
+Automatic preparation cannot generate speech. Request audio in chat.
+
+The reservation counts the request's output limit. Observer requests set an output limit of 16,000 tokens, so they hold less of the allowance. Models that count thinking separately add their thinking budget to that limit, and the reservation includes it.
+
+Conservative bounds can pause preparation before its recorded spending reaches the allowance. When an observer request does not fit, new observer runs wait until a request of that size fits. That happens next month, or after you raise the allowance. Background email checks keep running until the allowance itself is used up. Your normal monthly limit and task check-ins still apply.
 
 ## Task check-ins
 

@@ -2,6 +2,7 @@ import type { Root, Text, Element } from 'hast';
 import type { Root as MarkdownRoot } from 'mdast';
 import remarkInlineLinks from 'remark-inline-links';
 import { SKIP, visit } from 'unist-util-visit';
+export { isPlainParagraph } from '../../shared/plain-paragraph';
 
 export function remarkLinkDestinations() {
   return (tree: MarkdownRoot) => {
@@ -25,6 +26,57 @@ export function rehypeMessageBreaks() {
         if (next?.type === 'text' && next.value.startsWith('\n')) next.value = next.value.slice(1);
       });
       return SKIP;
+    });
+  };
+}
+
+const directed = new Set([
+  'p',
+  'li',
+  'ul',
+  'ol',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'blockquote',
+  'table',
+  'td',
+  'th',
+]);
+
+export function textDirection(value: string | Root | Element) {
+  let score = 0;
+  function count(text: string | Root | Element) {
+    if (typeof text === 'string') {
+      for (const letter of text.match(/\p{L}/gu) ?? [])
+        score +=
+          /[\p{Script=Hebrew}\p{Script=Arabic}\p{Script=Syriac}\p{Script=Thaana}\p{Script=Nko}]/u.test(
+            letter,
+          )
+            ? 1
+            : -1;
+      return;
+    }
+    for (const child of text.children) {
+      if (child.type === 'text') count(child.value);
+      else if (child.type === 'element' && child.tagName !== 'code' && child.tagName !== 'pre')
+        count(child);
+    }
+  }
+  count(value);
+  return score > 0 ? 'rtl' : undefined;
+}
+
+export function rehypeTextDirection() {
+  return (tree: Root) => {
+    visit(tree, 'element', (node) => {
+      if (node.tagName === 'pre' || node.tagName === 'code') return SKIP;
+      if (!directed.has(node.tagName)) return;
+      const dir = textDirection(node);
+      if (dir) node.properties = { ...node.properties, dir };
     });
   };
 }
@@ -56,8 +108,7 @@ export function rehypeLocalLinks() {
       }
       if (node.type !== 'text' || index === undefined || !parent) return;
       const parts: (Text | Element)[] = [];
-      const pattern =
-        /(?<![\w/:])\/(?:api\/artifacts|vault|credentials)\/[A-Za-z0-9_-]+(?:[?#][^\s<>"'\[\]()]+)?/g;
+      const pattern = /(?<![\w/:])\/api\/artifacts\/[A-Za-z0-9_-]+(?:[?#][^\s<>"'\[\]()]+)?/g;
       let cursor = 0;
       for (const match of node.value.matchAll(pattern)) {
         if (match.index > cursor)

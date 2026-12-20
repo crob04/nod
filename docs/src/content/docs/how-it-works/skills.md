@@ -42,19 +42,21 @@ The library combines task guides in [`src/runtime/skills`](https://github.com/n8
 | `learning-and-study`      | `sales-and-crm`         | `research`               |
 | `personal-finance`        | `software-and-websites` | `writing-and-content`    |
 | `privacy-and-accounts`    | `n8n`                   | `visual-replies`         |
-| `shopping`                |                         |                          |
+| `shopping`                | `nod`                   |                          |
 | `subscriptions-and-bills` |                         |                          |
 | `travel`                  |                         |                          |
 
 Eight guides have a reference for one specific case: recurring meetings, data imports, government forms, catalog synchronization, corpus research, purchase claims, existing travel bookings and n8n Telegram workflows.
+
+The artifacts guide has two references. `pages.md` holds the rules of the file preview, a base stylesheet with light and dark themes, and rules for type, colour, layout and content of an HTML page. `page-layouts.md` gives the section order for a specification, a runbook, a reference page, a weekly update and meeting notes. The model reads `pages.md` before it writes an HTML page. The workspace has no browser, so the model checks the source of an HTML page and never sees it rendered.
 
 ## How the model reads a guide
 
 The `skills` tool has these actions:
 
 - `{action: "list"}` returns the names and descriptions of built-in guides. Learned skills are listed in the owner context.
-- `{action: "read", name}` loads a guide's `SKILL.md` or a learned skill. Add `file: "references/<name>.md"` to load one reference of a guide.
-- `{action: "save", name, description, body}` and `{action: "patch", name, old, new}` write a learned skill. See [Learned skills](/how-it-works/memory/#learned-skills).
+- `{action: "read", name}` loads a guide's `SKILL.md` (along with any active owner overlays for that guide) or a learned skill. Add `file: "references/<name>.md"` to load one reference of a guide.
+- `{action: "save", name, description, body, overlayFor?}` and `{action: "patch", name, old, new}` write a learned skill or an overlay for a built-in guide without modifying the shipped default. Learned skills keep version history for rollback and auto-demote as stale after repeated turn failures. See [Learned skills](/how-it-works/memory/#learned-skills).
 
 The system prompt tells the model to pick a guide by the task's purpose, the user's constraints and the required result. A compound task can load more than one guide. After compaction, the model can read a guide again.
 
@@ -112,4 +114,5 @@ These results don't establish a general quality or safety gain. The booking, bud
 - [Agent runtime](/how-it-works/agent-runtime/)
 - [Architecture](/how-it-works/architecture/)
 - [How memory works](/how-it-works/memory/)
+- [Skills in Settings](/use/skills/)
 - [Capability evals](/contribute/evals/)

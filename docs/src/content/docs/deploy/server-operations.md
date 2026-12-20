@@ -96,7 +96,7 @@ The restore command restores file ownership and the original Vault key. It stops
 
 If configuration validation fails before data is restored, the command removes the newly created `.env` so you can correct the backup configuration and retry. A failure after restoration starts keeps the new project for inspection.
 
-Open Nod with the saved token. Check conversation history, workspace files, model settings, and channel status. Check a saved credential through the private form without sending its value to chat. Review schedules before leaving the server running.
+Open Nod with the saved token. Check conversation history, workspace files, model settings, and channel status. Open a saved login in **Vault** to check that it opens, without sending its value to chat. Review schedules before leaving the server running.
 
 A restore returns data to the backup's point in time. It does not undo messages or actions that happened afterwards.
 
@@ -164,7 +164,36 @@ docker compose up -d --wait server
 
 Reconnect web and desktop clients with the new token. The previous token no longer grants access. Channel credentials are separate.
 
-Don't replace `NOD_VAULT_KEY` to rotate access. It encrypts saved credentials; changing it without re-encrypting those records makes them unreadable.
+Don't replace `NOD_VAULT_KEY` in `.env` directly without re-encrypting stored records—doing so makes saved credentials unreadable.
+
+## Rotate the Vault key
+
+To rotate `NOD_VAULT_KEY` (for example after a host compromise), re-encrypt all Vault records, app grants, model connections, channel settings, channel session keys, and app identity files in a single transaction while Nod is stopped:
+
+1. Create a backup first.
+2. Stop the server while keeping PostgreSQL running:
+
+   ```sh title="Terminal"
+   docker compose stop server browser workspace
+   ```
+
+3. Generate a replacement 32-byte base64 key and run the rotation CLI inside the server image:
+
+   ```sh title="Terminal"
+   export NOD_NEW_VAULT_KEY=$(openssl rand -base64 32)
+   docker compose run --rm --no-deps -e NOD_NEW_VAULT_KEY server node --import tsx src/server/rotate-vault-key.ts
+   ```
+
+   For a source installation outside Docker, export `NOD_NEW_VAULT_KEY` and run `pnpm run rotate:vault-key` (it loads `.env` and defaults `NOD_DATA_ROOT` to `.local`).
+
+4. Replace `NOD_VAULT_KEY` in `.env` with the value of `NOD_NEW_VAULT_KEY`, clear `NOD_NEW_VAULT_KEY` from your shell, and start Nod again:
+
+   ```sh title="Terminal"
+   unset NOD_NEW_VAULT_KEY
+   docker compose up -d --wait
+   ```
+
+If any record cannot be decrypted with the current key, the transaction rolls back without changing the database or identity files.
 
 ## Related resources
 

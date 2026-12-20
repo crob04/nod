@@ -2,7 +2,14 @@ import { useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { api, ApiError, errorMessage } from '../lib/api';
 import { analyticsForCurrentSession, appConnectionAnalytics } from '../lib/analytics';
-import { cancelSetup, connectionUrl, readSetup, setupLinkHash } from '../lib/connection-url';
+import type { Connection } from '../../shared/contracts';
+import {
+  cancelSetup,
+  connectionUrl,
+  openSignInWindow,
+  readSetup,
+  setupLinkHash,
+} from '../lib/connection-url';
 import { desktopLinksAvailable, openConnection } from '../lib/desktop';
 
 const outcomes = ['connected', 'continued', 'cancelled', 'failed', 'expired'];
@@ -20,11 +27,13 @@ function outcomeMessage(name: string, result?: string) {
 export function useAppSignIn({
   entry,
   name,
+  connection,
   onSettled,
   onSetup,
 }: {
-  entry: 'onboarding' | 'chat';
+  entry: 'onboarding' | 'chat' | 'suggestions';
   name(service: string): string;
+  connection?(service: string): Connection | undefined;
   onSettled(): void;
   onSetup?(url: string): void;
 }) {
@@ -201,10 +210,10 @@ export function useAppSignIn({
     const external = desktopLinksAvailable();
     const popup = external
       ? null
-      : window.open(
+      : openSignInWindow(
+          connection?.(slug),
           `/connection-loading.html?service=${encodeURIComponent(slug)}`,
           restarting ? '_blank' : `nod-connect-${slug}`,
-          'popup,width=520,height=720',
         );
     try {
       if (popup) popup.opener = null;
@@ -212,7 +221,6 @@ export function useAppSignIn({
     const controller = new AbortController();
     request.current = controller;
     controller.signal.addEventListener('abort', () => popup?.close(), { once: true });
-    if (!restarting) signInWindow.current = popup;
     setService(slug);
     setPending('opening');
     setPairingConfirmed(false);
@@ -290,7 +298,7 @@ export function useAppSignIn({
         next = 'waiting';
       else clearAttempt();
       setError(errorMessage(cause));
-      capture('ui_error', { area: entry, action: 'connect' });
+      capture('ui_error', { area: entry === 'suggestions' ? 'chat' : entry, action: 'connect' });
     } finally {
       if (request.current === controller) {
         request.current = null;

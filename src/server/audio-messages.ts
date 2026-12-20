@@ -15,6 +15,7 @@ import { appPages } from '../shared/app-links.ts';
 import { classifyVerificationReply, securityCodeIn } from '../shared/verification-code.ts';
 import { questionAnswerSchema } from '../shared/answer-choices.ts';
 import { messageTextLimit, messageTooLongError } from '../shared/message-limits.ts';
+import { validateRequestText } from './request-text.ts';
 
 const audioMessageOptions = { config: { rateLimit: { max: 120, timeWindow: '1 minute' } } };
 
@@ -29,9 +30,22 @@ export const messageInput = z
     attachmentIds: z.array(z.uuid()).default([]),
     replyToMessageId: z.uuid().optional(),
     questionAnswer: questionAnswerSchema.optional(),
+    cardChoice: z.literal(true).optional(),
     approvalAnswer: z.object({ approvalId: z.uuid(), approved: z.boolean() }).strict().optional(),
     replyQuote: z.string().trim().min(1).max(4000).optional(),
     seenMessageId: z.uuid().optional(),
+    botId: z.uuid().optional(),
+    mentions: z
+      .array(
+        z.strictObject({
+          botId: z.uuid(),
+          name: z.string().min(1).max(100),
+          offset: z.number().int().nonnegative(),
+          displayOffset: z.number().int().nonnegative().optional(),
+        }),
+      )
+      .max(100)
+      .optional(),
     clientMessageId: z.uuid().optional(),
     threadId: z.uuid().optional(),
     chatClearedAt: z.iso.datetime().nullable().optional(),
@@ -117,9 +131,10 @@ export function registerAudioMessages(app: FastifyInstance, dependencies: AppDep
         }
       }
       if (!recording) throw invalid('Choose an audio recording.');
+      validateRequestText(rawMessage);
       const input = messageInput
         .extend({ clientMessageId: z.uuid(), threadId: z.uuid() })
-        .refine((value) => !value.approvalAnswer)
+        .refine((value) => !value.approvalAnswer && !value.cardChoice)
         .refine(
           (value) =>
             !value.questionAnswer ||
@@ -217,8 +232,11 @@ export function registerAudioMessages(app: FastifyInstance, dependencies: AppDep
       const codeLike =
         classifyVerificationReply(text).kind !== 'ordinary' || Boolean(securityCodeIn(text));
       let verificationRequestId = input.verificationRequestId;
-      if (!verificationRequestId && verificationRequests.length) {
-        const eligible = verificationRequests.filter(
+      const chatRequests = verificationRequests.filter(
+        (pending) => (pending.botId ?? null) === (input.botId ?? null),
+      );
+      if (!verificationRequestId && chatRequests.length) {
+        const eligible = chatRequests.filter(
           (pending) => !accepted.replyTurnId || pending.turnId === accepted.replyTurnId,
         );
         if (eligible.length !== 1)

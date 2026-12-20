@@ -1,31 +1,24 @@
 import { lazy, Suspense, useEffect, useRef, useState, type ComponentProps } from 'react';
 import { FileActions, fileDrag, prepareFile } from './file-actions';
-import type { Artifact, Message } from '../../shared/contracts';
-import { presentationSchema } from '../../shared/presentation';
+import type { Artifact } from '../../shared/contracts';
+import { messageFiles } from './attachment-files';
 import { attachmentKind, fileSize, fileType } from '../lib/attachment-kind';
 import { FileGlyph } from './attachment-glyph';
-import { AudioPlayer } from './audio-player';
+import { AudioPlayer } from './media-players';
 import { SharedMessageCard } from './shared-message-card';
 import { useArtifactDrawer } from './artifact-context';
 import { observeAnalyticsView } from '../lib/analytics';
-import {
-  ImageGallery,
-  ownedArtifactUrl,
-  type AttachmentTrigger,
-  type ImagePreview,
-} from './attachment-images';
-import {
-  loadPreviewPdf,
-  PdfPage,
-  type PreviewPdfDocument,
-  type PreviewPdfLoading,
-} from './attachment-pdf';
+import { ImageGallery, type AttachmentTrigger, type ImagePreview } from './attachment-images';
+import type { loadPreviewPdf, PreviewPdfDocument, PreviewPdfLoading } from './attachment-pdf';
 
 type LoadPdf = typeof loadPreviewPdf;
+const defaultLoadPdf: LoadPdf = async (...args) =>
+  (await import('./attachment-pdf')).loadPreviewPdf(...args);
+const LazyPdfPage = lazy(async () => ({ default: (await import('./attachment-pdf')).PdfPage }));
 const AttachmentData = lazy(() => import('./attachment-data'));
 type DataKind = ComponentProps<typeof AttachmentData>['kind'];
 const ignoreDetail = () => {};
-const thumbnailKinds = new Set([
+export const thumbnailKinds = new Set([
   'markdown',
   'text',
   'csv',
@@ -37,7 +30,15 @@ const thumbnailKinds = new Set([
   'n8n-workflow',
 ]);
 
-function DataThumbnail({ item, kind }: { item: ImagePreview; kind: DataKind }) {
+export function DataThumbnail({
+  item,
+  kind,
+  wide = false,
+}: {
+  item: ImagePreview;
+  kind: DataKind;
+  wide?: boolean;
+}) {
   const element = useRef<HTMLDivElement>(null);
   const [visible, setVisible] = useState(false);
   useEffect(() => {
@@ -59,7 +60,12 @@ function DataThumbnail({ item, kind }: { item: ImagePreview; kind: DataKind }) {
     return () => observer.disconnect();
   }, []);
   return (
-    <div className="attachment-card-preview is-data" ref={element} aria-hidden="true" inert>
+    <div
+      className={`attachment-card-preview is-data${wide ? ' is-wide' : ''}`}
+      ref={element}
+      aria-hidden="true"
+      inert
+    >
       {visible && (
         <div className="attachment-card-preview-content">
           <Suspense fallback={null}>
@@ -157,13 +163,15 @@ function PdfThumbnail({
   return (
     <span className="attachment-card-preview" ref={element} aria-hidden="true">
       {document && (
-        <PdfPage
-          document={document}
-          number={1}
-          width={width + 24}
-          onError={hide}
-          onRendered={release}
-        />
+        <Suspense fallback={null}>
+          <LazyPdfPage
+            document={document}
+            number={1}
+            width={width + 24}
+            onError={hide}
+            onRendered={release}
+          />
+        </Suspense>
       )}
     </span>
   );
@@ -185,8 +193,10 @@ function DocumentCard({
   const [pages, setPages] = useState<number | null>(null);
   const [thumbnail, setThumbnail] = useState(kind === 'pdf');
   const dataThumbnail = thumbnailKinds.has(kind ?? '');
+  const wide = Boolean(item.version) && kind === 'html';
   const meta = [
-    fileType(item.name),
+    wide ? 'Page' : fileType(item.name),
+    item.version && (wide || item.version.version > 1) ? `Version ${item.version.version}` : '',
     pages ? `${pages} ${pages === 1 ? 'page' : 'pages'}` : '',
     fileSize(item.size),
   ]
@@ -197,7 +207,7 @@ function DocumentCard({
       draggable
       onDragStart={(event) => fileDrag(event, item)}
       onPointerEnter={() => prepareFile(item)}
-      className={`attachment-card is-${kind ?? 'file'}${thumbnail || dataThumbnail ? ' has-preview' : ''}${selected ? ' is-selected' : ''}`}
+      className={`attachment-card is-${kind ?? 'file'}${wide ? ' is-page' : ''}${thumbnail || dataThumbnail ? ' has-preview' : ''}${selected ? ' is-selected' : ''}`}
     >
       {thumbnail && (
         <PdfThumbnail
@@ -207,81 +217,40 @@ function DocumentCard({
           onThumbnail={setThumbnail}
         />
       )}
-      {dataThumbnail && <DataThumbnail item={item} kind={kind as DataKind} />}
+      {dataThumbnail && <DataThumbnail item={item} kind={kind as DataKind} wide={wide} />}
       <button
         type="button"
         className="attachment-card-open"
         aria-current={selected || undefined}
         onClick={(event) => onOpen({ element: event.currentTarget, keyboard: event.detail === 0 })}
       >
-        <CardDetails name={item.name} mimeType={mimeType} meta={meta} />
+        <CardDetails
+          name={wide ? (item.version?.title ?? item.name) : item.name}
+          mimeType={mimeType}
+          meta={meta}
+        />
       </button>
       <FileActions item={item} />
     </div>
   );
 }
 
-function messageFiles(attachments: Artifact[]) {
-  const owned = [...new Map(attachments.map((artifact) => [artifact.id, artifact])).values()]
-    .filter((artifact) => ownedArtifactUrl(artifact.url))
-    .map((artifact): ImagePreview => ({ ...artifact, downloadUrl: artifact.url }));
-  const animated = owned.some(
-    (item) =>
-      item.source === 'sticker' &&
-      ['sticker', 'video'].includes(attachmentKind(item.mimeType ?? '', item.name) ?? ''),
-  );
-  const preview = (item: ImagePreview) =>
-    animated &&
-    (item.source === 'sticker-preview' ||
-      (item.source === 'sticker' &&
-        item.name === 'sticker-preview.jpg' &&
-        item.mimeType === 'image/jpeg'));
-  const all = owned.filter((item) => !preview(item));
-  const visual = all.filter((item) =>
-    ['image', 'video', 'sticker'].includes(attachmentKind(item.mimeType ?? '', item.name) ?? ''),
-  );
-  return {
-    all,
-    visual,
-    rest: all.filter((item) => !visual.includes(item)),
-  };
-}
-
-export function conversationFiles(
-  messages: (Pick<Message, 'attachments'> & Partial<Pick<Message, 'id' | 'presentation'>>)[],
-) {
-  const files = messages.flatMap((message) => {
-    const { all } = messageFiles(message.attachments);
-    const parsed = presentationSchema.safeParse(message.presentation);
-    const presentation: ImagePreview[] =
-      message.id &&
-      parsed.success &&
-      !['image', 'apps', 'bug-report', 'schedule-run'].includes(parsed.data.type)
-        ? [
-            {
-              id: `presentation:${message.id}`,
-              url: '',
-              name: parsed.data.title,
-              size: 0,
-              presentation: parsed.data,
-            },
-          ]
-        : [];
-    return [...presentation, ...all];
-  });
-  return [...new Map(files.map((file) => [file.id, file])).values()];
-}
-
 export function MessageAttachments({
   attachments,
-  loadDocument = loadPreviewPdf,
+  loadDocument = defaultLoadPdf,
 }: {
   attachments: Artifact[];
   loadDocument?: LoadPdf;
 }) {
   const drawer = useArtifactDrawer();
   const container = useRef<HTMLDivElement>(null);
-  const { visual, rest } = messageFiles(attachments);
+  const visual: ImagePreview[] = [];
+  const rest: ImagePreview[] = [];
+  for (const file of messageFiles(attachments)) {
+    const kind = attachmentKind(file.mimeType ?? '', file.name);
+    if (kind === 'image' || kind === 'video' || kind === 'sticker') visual.push(file);
+    else rest.push(file);
+  }
   const exposure = JSON.stringify(
     [...visual.slice(0, 4), ...rest].map((item) => [item.id, item.mimeType, item.name]),
   );

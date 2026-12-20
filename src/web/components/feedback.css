@@ -53,10 +53,10 @@
   justify-content: center;
   gap: 8px;
   padding: 8px 12px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--color-border-secondary);
   border-radius: var(--control-radius);
   background: transparent;
-  color: var(--text-secondary);
+  color: var(--color-text-secondary);
   font-size: var(--text-control);
   white-space: nowrap;
 }
@@ -72,7 +72,7 @@
   opacity: 0.6;
 }
 .feedback-footer {
-  border-top: 1px solid var(--border);
+  border-top: 1px solid var(--color-border-secondary);
   padding: 16px 28px;
   display: flex;
   justify-content: space-between;
@@ -90,7 +90,7 @@
 .feedback-draft-status {
   margin: 0 28px 16px;
   font-size: var(--text-control);
-  color: var(--muted-foreground);
+  color: var(--color-text-tertiary);
 }
 .feedback-dialog .field {
   display: grid;
@@ -99,7 +99,7 @@
 }
 .feedback-composer {
   overflow: hidden;
-  border: 1px solid var(--input);
+  border: 1px solid var(--color-border);
   border-radius: 10px;
   background: var(--input-background);
 }
@@ -117,7 +117,7 @@
   min-height: 136px;
   max-height: 220px;
   background: transparent;
-  color: var(--foreground);
+  color: var(--color-text);
 }
 .feedback-length-error {
   margin: 0;
@@ -136,12 +136,12 @@
   padding: 4px 8px 8px;
 }
 .feedback-composer-toolbar > .button {
-  color: var(--text-secondary);
+  color: var(--color-text-secondary);
   border-radius: 6px;
 }
 .feedback-composer-toolbar > span {
   font-size: 12px;
-  color: var(--muted-foreground);
+  color: var(--color-text-tertiary);
 }
 .feedback-dialog .feedback-editor:focus-visible {
   outline: none;
@@ -164,10 +164,10 @@
   gap: 8px;
   max-width: calc(100vw - 32px);
   padding: 16px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--color-border-secondary);
   border-radius: var(--card-radius);
-  background: var(--surface-overlay);
-  color: var(--foreground);
+  background: var(--color-bg-overlay);
+  color: var(--color-text);
   box-shadow: var(--shadow-menu);
   font-size: var(--text-control);
 }
@@ -178,7 +178,7 @@
   display: flex;
   padding: 4px;
   margin-left: 12px;
-  color: var(--muted-foreground);
+  color: var(--color-text-tertiary);
   background: transparent;
   border-radius: 4px;
 }
@@ -250,128 +250,5 @@
   }
   .feedback-draft-status {
     margin-inline: 16px;
-  }
-}
-
-.feedback-discovery-hint {
-  --hint-background: var(--surface);
-  --hint-border: var(--border);
-  position: fixed;
-  z-index: 25;
-  width: 280px;
-  max-width: calc(100vw - 24px);
-  padding: 18px;
-  border: 1px solid var(--hint-border);
-  border-left: 3px solid var(--brand-pink);
-  border-radius: 14px;
-  padding-left: 16px;
-  color: var(--foreground);
-  background: var(--hint-background);
-  box-shadow: 0 5px 20px var(--shadow-overlay);
-  animation: feedback-hint-in 220ms ease-out both;
-}
-
-.feedback-discovery-hint::before {
-  content: '';
-  position: absolute;
-  top: -8px;
-  left: calc(var(--hint-arrow) - 7px);
-  width: 14px;
-  height: 14px;
-  border-left: 1px solid var(--hint-border);
-  border-top: 1px solid var(--hint-border);
-  background: var(--hint-background);
-  transform: rotate(45deg);
-}
-
-body:has(.artifact-drawer.is-overlay) .feedback-discovery-hint {
-  display: none;
-}
-
-.feedback-discovery-heading {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  min-height: 24px;
-  padding-right: 16px;
-}
-
-.feedback-discovery-heading h2 {
-  margin: 0;
-  font-size: 16px;
-  line-height: 24px;
-  font-weight: 550;
-  letter-spacing: -0.25px;
-}
-
-.feedback-discovery-heading .brand-glyph {
-  flex: none;
-  width: 25px;
-  height: 25px;
-}
-
-.feedback-discovery-hint p {
-  margin: 7px 0 0;
-  color: var(--text-secondary);
-  font-size: 13px;
-  line-height: 19px;
-}
-
-.feedback-discovery-dismiss {
-  position: absolute;
-  top: 9px;
-  right: 8px;
-  display: grid;
-  place-items: center;
-  width: 26px;
-  height: 26px;
-  padding: 0;
-  border: 0;
-  border-radius: 6px;
-  color: var(--muted-foreground);
-  background: transparent;
-  cursor: pointer;
-}
-
-.feedback-discovery-dismiss:hover {
-  color: var(--foreground);
-  background: var(--hover);
-}
-
-.chat-report-button[data-discovery] {
-  color: var(--foreground);
-  background: var(--accent-soft);
-  animation: feedback-control-notice 900ms ease-out 1;
-}
-
-.feedback-discovery-dismiss:focus-visible {
-  outline: 2px solid var(--ring);
-  outline-offset: 1px;
-}
-
-@keyframes feedback-hint-in {
-  from {
-    opacity: 0;
-    transform: translateY(-3px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-@keyframes feedback-control-notice {
-  from {
-    box-shadow: 0 0 0 3px var(--accent-border);
-  }
-  to {
-    box-shadow: 0 0 0 0 transparent;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .feedback-discovery-hint,
-  .chat-report-button[data-discovery] {
-    animation: none;
   }
 }

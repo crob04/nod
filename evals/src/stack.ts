@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import pg from 'pg';
-import { createAgentSession } from '@earendil-works/pi-coding-agent';
 import type { ModelEffort } from '../../src/shared/models.ts';
 import { parse } from 'dotenv';
 import { readFile } from 'node:fs/promises';
@@ -18,7 +17,7 @@ import { integrationDatabaseUrl } from '../../scripts/local-database.ts';
 import { accessCookie, accessKey } from '../../src/server/access.ts';
 import { createCapture, type Observation } from './capture.ts';
 import { collectUsage, type Run } from './trace.ts';
-import { estimateAnthropicRequestUsd } from './spend.ts';
+import { estimateAnthropicRequestUsd, estimateCancelledRequestUsd } from './spend.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const repository = resolve(here, '../..');
@@ -39,12 +38,13 @@ export async function loadWaitingTurnSql(source: string): Promise<(alias: string
   return legacy.waitingTurnSql ?? ((alias) => `${alias}.status='waiting'`);
 }
 
-export type Provider = 'openai' | 'anthropic' | 'openrouter';
+export type Provider = 'openai' | 'anthropic' | 'openrouter' | 'bifrost';
 
 export interface Model {
   provider: Provider;
   name: string;
   apiKey: string;
+  baseUrl?: string;
   effort?: ModelEffort;
 }
 
@@ -52,7 +52,10 @@ export const keyVariables: Record<Provider, string> = {
   openai: 'OPENAI_API_KEY',
   anthropic: 'ANTHROPIC_API_KEY',
   openrouter: 'OPENROUTER_API_KEY',
+  bifrost: 'BIFROST_API_KEY',
 };
+
+export const defaultBifrostBaseUrl = 'https://bifrost.n8n.cloud';
 
 export async function loadEnvironment() {
   return {
@@ -66,17 +69,33 @@ function selectModel(
   provider: string = environment.LLM_PROVIDER || 'openai',
   name = environment.LLM_MODEL,
 ): Model {
-  if (provider !== 'openai' && provider !== 'anthropic' && provider !== 'openrouter')
+  if (
+    provider !== 'openai' &&
+    provider !== 'anthropic' &&
+    provider !== 'openrouter' &&
+    provider !== 'bifrost'
+  )
     throw new Error(
-      'Choose the openai, anthropic or openrouter provider, for example openai/gpt-6.1-sol or openrouter/moonshotai/kimi-k3.',
+      'Choose the openai, anthropic, openrouter or bifrost provider, for example openai/gpt-6.1-sol or bifrost/anthropic/claude-opus-5-5.',
     );
   const apiKey = environment[keyVariables[provider]];
   if (!apiKey) throw new Error(`Set ${keyVariables[provider]} to run ${provider} models.`);
-  if (provider === 'openrouter' && !name)
-    throw new Error('Name the OpenRouter model, for example openrouter/moonshotai/kimi-k3.');
+  if ((provider === 'openrouter' || provider === 'bifrost') && !name)
+    throw new Error(
+      provider === 'bifrost'
+        ? 'Name the Bifrost model, for example bifrost/anthropic/claude-opus-5-5.'
+        : 'Name the OpenRouter model, for example openrouter/moonshotai/kimi-k3.',
+    );
   const model = name || agentModels[provider];
   if (!model) throw new Error(`Name the ${provider} model.`);
-  return { provider, name: model, apiKey };
+  return {
+    provider,
+    name: model,
+    apiKey,
+    ...(provider === 'bifrost'
+      ? { baseUrl: environment.BIFROST_BASE_URL || defaultBifrostBaseUrl }
+      : {}),
+  };
 }
 
 export async function approvalOrder(pool: pg.Pool) {
@@ -125,6 +144,25 @@ export interface Stack {
   event(summary: string, sources?: string[]): Promise<string>;
   stop(): Promise<void>;
   finalUsage?: Run['usage'];
+  effort?: ModelEffort;
+}
+
+export async function waitForIdleObserver(
+  pool: Pick<pg.Pool, 'query'>,
+  sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  attempts = 240,
+) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const busy = (
+      await pool.query<{ id: string }>(
+        `SELECT u.id FROM turns u WHERE (u.proactive OR u.session_id IN (SELECT observer_session_id FROM threads))
+          AND (u.status IN ('queued','running') OR (u.status='waiting' AND NOT EXISTS
+            (SELECT 1 FROM turns n WHERE n.owner_id=u.owner_id AND n.parent_turn_id=u.id AND n.session_id=u.session_id AND n.started_at IS NOT NULL))) LIMIT 1`,
+      )
+    ).rows[0];
+    if (!busy) return;
+    await sleep(250);
+  }
 }
 
 export function createStackRequest(baseUrl: string, cookie: string): Stack['request'] {
@@ -186,6 +224,7 @@ export async function startStack(options: {
   process.env.NODE_ENV = 'production';
   process.env.DEV_INSPECTOR = 'true';
   process.env[keyVariables[model.provider]] = model.apiKey;
+  if (model.baseUrl) process.env.BIFROST_BASE_URL = model.baseUrl;
   process.chdir(appSource);
 
   let containerStarted = false;
@@ -386,11 +425,26 @@ export async function startStack(options: {
         provider: model.provider,
         model: model.name,
         credentials: {
-          [model.provider]: { type: 'api_key', key: model.apiKey },
+          [model.provider]:
+            model.provider === 'bifrost'
+              ? { type: 'endpoint', url: model.baseUrl ?? defaultBifrostBaseUrl, key: model.apiKey }
+              : { type: 'api_key', key: model.apiKey },
         },
       },
     });
     await models.initialize();
+    const current = models.view().selection;
+    const effort = model.effort ?? 'high';
+    if (current && current.effort !== effort) {
+      const connection = models.view().connections.find((row) => row.id === current.connectionId);
+      const choice = connection?.models.find((item) => item.id === current.modelId);
+      if (choice?.efforts.length && !choice.efforts.includes(effort)) {
+        if (model.effort)
+          throw new Error(
+            `${model.name} does not support --effort ${model.effort}. Use one of: ${choice.efforts.join(', ')}.`,
+          );
+      } else if (choice?.efforts.length) await models.select({ ...current, effort });
+    }
     if (options.backgroundModel) {
       if (!('setRoute' in models))
         throw new Error('--background-model needs app code that supports model routes.');
@@ -404,16 +458,25 @@ export async function startStack(options: {
         throw new Error(
           `${model.provider} has no light model that costs no more than ${model.name}, so --background-model light would run ${model.name}.`,
         );
-      await models.setRoute(
-        'background',
+      const route =
         options.backgroundModel === 'light'
-          ? 'light'
+          ? ('light' as const)
           : {
               connectionId: connection!.id,
               modelId: choice!.id,
               effort: choice!.efforts.includes('high') ? 'high' : choice!.efforts[0]!,
-            },
-      );
+            };
+      await models.setRoute('schedule', route);
+      const work = () => models.workModel({ kind: 'background' }).selection;
+      if (
+        JSON.stringify(work()) !== JSON.stringify(models.workModel({ kind: 'schedule' }).selection)
+      ) {
+        await models.setRoute('schedule', null);
+        await (models.setRoute as (lane: string, value: typeof route) => Promise<void>)(
+          'background',
+          route,
+        );
+      }
     }
     const computer = createContainerBrowserComputer({
       dataRoot: join(directory, '.local'),
@@ -432,20 +495,11 @@ export async function startStack(options: {
             model: model.name,
             apiKey: model.apiKey,
             resolve: (choice) => models.resolve(false, choice),
+            resolveLight: (choice) => models.resolveClassification(false, choice),
             sessionRoot,
-            ...(model.effort
-              ? {
-                  createSession: (input) =>
-                    createAgentSession(
-                      input?.model?.id === model.name
-                        ? { ...input, thinkingLevel: model.effort }
-                        : input,
-                    ),
-                }
-              : {}),
           }),
         ),
-        computer,
+        computer: { ...computer, screenshot: capture.screenshot(computer, options.siteHosts) },
         workspace: createDockerWorkspace({ container, workspaceRoot }),
         integrations: options.integrations,
         messagingSetup: {
@@ -486,7 +540,7 @@ export async function startStack(options: {
               ).createOpenAIRelevanceClassifier({ apiKey: environment.OPENAI_API_KEY }),
             }
           : {}),
-        ...((typesafe || model.provider !== 'anthropic') &&
+        ...((typesafe || (model.provider !== 'anthropic' && model.provider !== 'bifrost')) &&
         existsSync(join(appSource, 'src/providers/decisions.ts'))
           ? {
               decisions: (
@@ -510,11 +564,14 @@ export async function startStack(options: {
           provider: model.provider,
           resolve: () => models.resolveClassification(),
           configured: () => models.hasClassificationModel(),
+          estimateRequestUsd: estimateCancelledRequestUsd,
+          estimateAnthropicRequestUsd,
         }),
         memoryCurator: createPiMemoryCurator({
           provider: model.provider,
           resolve: () => models.resolve(true),
           configured: () => models.configured,
+          estimateRequestUsd: estimateCancelledRequestUsd,
           estimateAnthropicRequestUsd,
         }),
         onboardingCurator: createPiMemoryCurator({
@@ -524,8 +581,19 @@ export async function startStack(options: {
           resolve: async () => ({ ...(await models.resolve()), effort: 'off' }),
           configured: () => models.configured,
           lightest: true,
+          estimateRequestUsd: estimateCancelledRequestUsd,
+          estimateAnthropicRequestUsd,
         }),
-        linkPreviews: createPublicLinkPreviewProvider(),
+        linkPreviews: options.hermetic
+          ? {
+              icon: async () => null,
+              image: async () => null,
+              text: async () => {
+                throw new Error('Link previews are disabled in hermetic evals.');
+              },
+              mapTile: async () => null,
+            }
+          : createPublicLinkPreviewProvider(),
         ...(options.desktop ? { desktop: options.desktop } : {}),
         model: { provider: model.provider, name: model.name, configured: true },
         ...(home
@@ -555,6 +623,7 @@ export async function startStack(options: {
       get finalUsage() {
         return finalUsage;
       },
+      effort: models.view().selection?.effort,
       proactivity: {
         view: () => engine.view(),
         control: (input) => engine.control(input),
@@ -598,6 +667,7 @@ export async function startStack(options: {
         if (!legacy && !sources && typeof application!.integrations.activitySources === 'function')
           for (const source of await application!.integrations.activitySources())
             if (source.active) observationSources.push(source.connectionId);
+        if (!legacy) await waitForIdleObserver(pool);
         const queued = legacy
           ? await (
               application!.triage.triageEvent as unknown as (

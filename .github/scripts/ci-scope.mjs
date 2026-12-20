@@ -98,6 +98,7 @@ export function selectChecks(paths, event = 'workflow_dispatch') {
     }
     if (path.startsWith('tests/')) {
       enable('types', 'integration');
+      if (path === 'tests/desktop-database.test.ts') enable('windows');
       if (/^tests\/[^/]+\.test\.ts$/.test(path)) testFiles.push(path);
       else testMode = 'all';
       continue;
@@ -124,7 +125,7 @@ export function selectChecks(paths, event = 'workflow_dispatch') {
       )
         enable('macos');
       if (
-        /^desktop\/(package\.json|pnpm-(lock|workspace)\.yaml|main\/(settings|windows-update)\.mjs|runtime\/(index\.mjs|windows\.mjs|protect-profile\.ps1)|scripts\/(drop-admin-privileges\.ps1|check-windows-updates\.mjs|prepare-windows-electron\.mjs|windows-installer\.nsi)|test\/settings\.test\.mjs)$/.test(
+        /^desktop\/(package\.json|pnpm-(lock|workspace)\.yaml|main\/(settings|system-awake|windows-update)\.mjs|runtime\/(index\.mjs|windows\.mjs|database\.mjs|protect-profile\.ps1)|scripts\/(drop-admin-privileges\.ps1|check-windows-updates\.mjs|postgres-binaries\.mjs|prepare-windows-electron\.mjs|windows-installer\.nsi)|test\/settings\.test\.mjs)$/.test(
           path,
         )
       )
@@ -132,7 +133,13 @@ export function selectChecks(paths, event = 'workflow_dispatch') {
       if (/^desktop\/runtime\/|^desktop\/test\/runtime-assets\.test\.mjs$/.test(path))
         enable('network');
       if (path === 'desktop/main/updates.mjs') enable('n8n');
-      if (path === 'desktop/scripts/check-browser-image.mjs') enable('images');
+      if (
+        path === 'desktop/licenses/speech.md' ||
+        /^desktop\/scripts\/(check-browser-image|engine-dependencies|speech-sources)\.mjs$/.test(
+          path,
+        )
+      )
+        enable('images');
       continue;
     }
     if (path.startsWith('deployment/n8n/')) {
@@ -328,6 +335,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     if (scope.build) quality.push('build');
     const output = {
       ...scope,
+      windows_smoke:
+        process.env.GITHUB_EVENT_NAME === 'pull_request' &&
+        (paths === null ||
+          paths.some((path) =>
+            /^(desktop\/(main|preload|ui|runtime)\/|desktop\/scripts\/(check-windows-startup|windows-avatar-window|windows-responsiveness|build-windows)\.|src\/web\/(lib\/clay\/|components\/chat-(search|tools)\.|pages\/chat\.|app\.tsx$)|\.github\/workflows\/ci\.yml$)/.test(
+              path,
+            ),
+          )),
       test_files: JSON.stringify(await orderTests(selectedFiles, timings)),
       desktop_test_files: JSON.stringify(
         selectDesktopTests(

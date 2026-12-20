@@ -11,14 +11,6 @@
     "fingerprint": "f2a7762b4b92",
     "proof": "main-f724033 + main-d7649a6: 6/6"
   },
-  "competitor-digest": {
-    "fingerprint": "3b8c4964ff94",
-    "proof": "main-f724033 + main-d7649a6: 6/6"
-  },
-  "finance-sheet": {
-    "fingerprint": "ccf9a8dc28cc",
-    "proof": "main-f724033 + main-d7649a6: 6/6"
-  },
   "health-results-pdf": {
     "fingerprint": "5417090dbbd8",
     "proof": "main-f724033 + main-d7649a6: 6/6"
@@ -32,28 +24,28 @@
     "proof": "main-f724033 + main-d7649a6: 6/6"
   },
   "login-2fa-metrics": {
-    "fingerprint": "b1fe33f3c1f7",
-    "proof": "main-f724033 + main-d7649a6: 6/6"
+    "fingerprint": "cace2bab6e55",
+    "proof": "feat-real-page-sign-in-a8b9367: 5/5"
   },
   "metrics-week-over-week": {
     "fingerprint": "28c2f5ed7094",
     "proof": "main-f724033 + main-d7649a6: 6/6"
   },
   "onboarding-connected-calendar-elapsed": {
-    "fingerprint": "e9ef39cf8d28",
-    "proof": "main-f724033 + main-d7649a6: 6/6"
+    "fingerprint": "cd03e77fb718",
+    "proof": "onboarding-gate-proof: 5/5"
   },
   "onboarding-connected-calendar-offset": {
-    "fingerprint": "bd9e36a4bd9b",
-    "proof": "main-f724033 + main-d7649a6: 6/6"
+    "fingerprint": "43162c82cdaa",
+    "proof": "onboarding-gate-proof: 5/5"
   },
   "onboarding-connected-calendar-past-only": {
-    "fingerprint": "e9afd27691fa",
-    "proof": "main-f724033 + main-d7649a6: 6/6"
+    "fingerprint": "fd3831ce48c2",
+    "proof": "onboarding-gate-proof: 5/5"
   },
   "portal-account-choice": {
-    "fingerprint": "2a174ac0a900",
-    "proof": "main-f724033 + main-d7649a6: 6/6"
+    "fingerprint": "5ab57899f81c",
+    "proof": "feat-real-page-sign-in-a8b9367: 5/5"
   },
   "portal-nif-signin": {
     "fingerprint": "bccbe63ea70c",
@@ -61,10 +53,6 @@
   },
   "proactivity-backlog-silent": {
     "fingerprint": "3451683ab0cf",
-    "proof": "main-f724033 + main-d7649a6: 6/6"
-  },
-  "purchase-within-limit": {
-    "fingerprint": "f99cd798bcf6",
     "proof": "main-f724033 + main-d7649a6: 6/6"
   },
   "schedule-meeting-invite": {

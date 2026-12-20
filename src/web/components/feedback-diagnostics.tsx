@@ -3,7 +3,8 @@ import { ChevronDown, Code, Download } from './icons';
 import type { FeedbackReport } from '../../shared/feedback';
 import { parseFeedbackActivity } from '../../shared/feedback-activity';
 import { integrationMetadata } from '../../shared/integrations';
-import { Button, Checkbox } from './ui';
+import { Checkbox } from './check-controls';
+import { Button } from './ui';
 import { Tabs } from './tabs';
 
 type ReportRecord = Record<string, unknown>;
@@ -221,7 +222,6 @@ export function FeedbackDiagnostics({
   const logs = reportLogs(data);
   const connections: ReportRecord[] = [
     ...rows(data?.connections),
-    ...rows(data?.browserConnections),
     ...rows(data?.directConnections).map((connection) => ({
       ...connection,
       method: 'direct',
@@ -255,7 +255,7 @@ export function FeedbackDiagnostics({
     <section className="feedback-diagnostics" aria-label="Diagnostic report" data-analytics-private>
       <div className="feedback-diagnostics-heading">
         <label>
-          <Checkbox checked={included} disabled={frozen} onChange={onToggleIncluded} />
+          <Checkbox checked={included} disabled={frozen} onCheckedChange={onToggleIncluded} />
           <span>Include diagnostic report</span>
         </label>
         {included && (

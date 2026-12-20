@@ -1,12 +1,39 @@
-import { auth, type OAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js';
+import type {
+  OAuthClientProvider,
+  OAuthDiscoveryState,
+} from '@modelcontextprotocol/sdk/client/auth.js';
+import type {
+  OAuthClientInformationMixed,
+  OAuthMetadata,
+  OAuthTokens,
+} from '@modelcontextprotocol/sdk/shared/auth.js';
 import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js';
-import { OAuthError, ServerError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import {
   DiscoveredSignInRequired,
+  publicClientMetadata,
   type DiscoveredOAuth,
   type DiscoveredOAuthState,
 } from '../../ports/discovered.ts';
 import { publicHttps, safeRemoteFetch } from './remote.ts';
+
+async function importMcpAuth() {
+  const [client, errors, types] = await Promise.all([
+    import('@modelcontextprotocol/sdk/client/auth.js'),
+    import('@modelcontextprotocol/sdk/server/auth/errors.js'),
+    import('@modelcontextprotocol/sdk/types.js'),
+  ]);
+  return { ...client, ...errors, protocolVersion: types.LATEST_PROTOCOL_VERSION };
+}
+
+let mcpAuthPromise: ReturnType<typeof importMcpAuth> | undefined;
+
+function loadMcpAuth() {
+  mcpAuthPromise ??= importMcpAuth().catch((error) => {
+    mcpAuthPromise = undefined;
+    throw error;
+  });
+  return mcpAuthPromise;
+}
 
 const publicSignIn = async (link: string) => (await publicHttps(link)).url.href;
 
@@ -14,32 +41,68 @@ export function createDiscoveredOAuth(
   fetchFn: FetchLike = safeRemoteFetch,
   signInLink: (link: string) => Promise<string> = publicSignIn,
 ): DiscoveredOAuth {
+  const bound =
+    (signal?: AbortSignal): FetchLike =>
+    (input, init) => {
+      signal?.throwIfAborted();
+      return fetchFn(input, {
+        ...init,
+        ...(signal
+          ? { signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal }
+          : {}),
+      });
+    };
+  async function challenge(endpoint: string, signal: AbortSignal) {
+    const { protocolVersion, extractWWWAuthenticateParams } = await loadMcpAuth();
+    const response = await bound(signal)(endpoint, {
+      method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(5000),
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 0,
+        method: 'initialize',
+        params: { protocolVersion, capabilities: {}, clientInfo: { name: 'Nod', version: '1' } },
+      }),
+    }).catch(() => undefined);
+    signal.throwIfAborted();
+    if (!response) return;
+    await response.body?.cancel().catch(() => {});
+    if (response.status === 401) return extractWWWAuthenticateParams(response).resourceMetadataUrl;
+  }
+
   async function run(
     endpoint: string,
     saved: DiscoveredOAuthState,
-    options: { state?: string; code?: string },
+    options: {
+      state?: string;
+      code?: string;
+      resourceMetadataUrl?: URL;
+      clientMetadataUrl?: string;
+    },
     signal?: AbortSignal,
   ) {
     signal?.throwIfAborted();
     let url: string | undefined;
     const provider: OAuthClientProvider = {
       redirectUrl: saved.redirectUri,
+      clientMetadataUrl: options.clientMetadataUrl,
       clientMetadata: {
-        client_name: 'Nod',
-        redirect_uris: [saved.redirectUri],
-        grant_types: ['authorization_code', 'refresh_token'],
-        response_types: ['code'],
-        token_endpoint_auth_method: 'none',
+        ...publicClientMetadata(saved.redirectUri),
         ...(saved.scope ? { scope: saved.scope } : {}),
       },
       state: () => options.state ?? '',
-      clientInformation: () => saved.clientInformation,
+      clientInformation: () => saved.clientInformation as OAuthClientInformationMixed | undefined,
       saveClientInformation: (value) => {
-        saved.clientInformation = value;
+        saved.clientInformation = value as DiscoveredOAuthState['clientInformation'];
       },
-      tokens: () => saved.tokens,
+      tokens: () => saved.tokens as OAuthTokens | undefined,
       saveTokens: (value) => {
-        saved.tokens = value;
+        saved.tokens = value as DiscoveredOAuthState['tokens'];
         saved.expiresAt =
           value.expires_in === undefined ? undefined : Date.now() + value.expires_in * 1000;
       },
@@ -54,29 +117,24 @@ export function createDiscoveredOAuth(
         return saved.verifier;
       },
       saveDiscoveryState: (value) => {
-        saved.discovery = value;
+        saved.discovery = value as unknown as DiscoveredOAuthState['discovery'];
       },
-      discoveryState: () => saved.discovery,
+      discoveryState: () => saved.discovery as unknown as OAuthDiscoveryState | undefined,
     };
+    const { auth } = await loadMcpAuth();
     const result = await auth(provider, {
       serverUrl: endpoint,
+      resourceMetadataUrl: options.resourceMetadataUrl,
       ...(options.code ? { authorizationCode: options.code } : {}),
       ...(saved.scope ? { scope: saved.scope } : {}),
-      fetchFn: (input, init) => {
-        signal?.throwIfAborted();
-        return fetchFn(input, {
-          ...init,
-          ...(signal
-            ? { signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal }
-            : {}),
-        });
-      },
+      fetchFn: bound(signal),
     });
     return { result, url };
   }
 
   return {
-    async begin(endpoint, redirectUri, state, scope, clientId, metadata) {
+    async begin(endpoint, redirectUri, state, scope, clientId, source = { kind: 'mcp' }) {
+      const metadata = source.kind === 'http' ? source.metadata : undefined;
       const saved: DiscoveredOAuthState = {
         redirectUri,
         ...(scope ? { scope } : {}),
@@ -97,7 +155,15 @@ export function createDiscoveredOAuth(
             }
           : {}),
       };
-      const result = await run(endpoint, saved, { state }, AbortSignal.timeout(30_000));
+      const signal = AbortSignal.timeout(30_000);
+      const discovery =
+        source.kind === 'mcp'
+          ? {
+              resourceMetadataUrl: await challenge(endpoint, signal),
+              clientMetadataUrl: source.clientMetadataUrl,
+            }
+          : undefined;
+      const result = await run(endpoint, saved, { state, ...discovery }, signal);
       if (result.result !== 'REDIRECT' || !result.url)
         throw new Error('The service did not provide a sign-in link.');
       return { url: await signInLink(result.url), saved };
@@ -108,16 +174,41 @@ export function createDiscoveredOAuth(
         throw new Error('The service did not complete sign-in.');
       return saved;
     },
-    async refresh(endpoint, saved, signal) {
-      if (!saved.tokens?.refresh_token) throw new DiscoveredSignInRequired();
-      const result = await run(endpoint, saved, {}, signal).catch((cause: unknown) => {
-        throw cause instanceof OAuthError && !(cause instanceof ServerError)
-          ? new DiscoveredSignInRequired()
-          : cause;
+    async refresh(_endpoint, saved, signal) {
+      const refreshToken = saved.tokens?.refresh_token;
+      const { clientInformation, discovery } = saved;
+      if (!refreshToken || !clientInformation || !discovery) throw new DiscoveredSignInRequired();
+      signal?.throwIfAborted();
+      const timeout = AbortSignal.timeout(30_000);
+      const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
+      const {
+        refreshAuthorization,
+        OAuthError,
+        ServerError,
+        TemporarilyUnavailableError,
+        TooManyRequestsError,
+      } = await loadMcpAuth();
+      const tokens = await refreshAuthorization(discovery.authorizationServerUrl, {
+        metadata: discovery.authorizationServerMetadata as OAuthMetadata | undefined,
+        clientInformation: clientInformation as OAuthClientInformationMixed,
+        refreshToken,
+        resource: discovery.resourceMetadata?.resource as URL | undefined,
+        fetchFn: bound(deadline),
+      }).catch((cause: unknown) => {
+        if (!(cause instanceof OAuthError)) throw cause;
+        const reason = [cause.errorCode, cause.message].filter(Boolean).join(': ').slice(0, 500);
+        if (cause instanceof TooManyRequestsError)
+          throw Object.assign(new Error(reason), { reason: 'rate_limited' });
+        if (cause instanceof ServerError || cause instanceof TemporarilyUnavailableError)
+          throw Object.assign(new Error(reason), { reason: 'unavailable' });
+        throw new DiscoveredSignInRequired(reason);
       });
-      if (result.result !== 'AUTHORIZED' || !saved.tokens?.access_token)
-        throw new DiscoveredSignInRequired();
-      return saved;
+      return {
+        ...saved,
+        tokens: { ...saved.tokens, ...tokens },
+        expiresAt:
+          tokens.expires_in === undefined ? undefined : Date.now() + tokens.expires_in * 1000,
+      };
     },
   };
 }

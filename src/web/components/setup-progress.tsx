@@ -87,12 +87,14 @@ export function SetupProgress({
           </details>
         )}
         {fraction !== undefined && (
-          <progress
+          <div
+            role="progressbar"
             className="setup-progress-download"
             aria-label="Download progress"
             aria-valuetext={line}
-            max={1}
-            value={fraction}
+            aria-valuemin={0}
+            aria-valuemax={1}
+            aria-valuenow={fraction}
           />
         )}
         {children && <div className="setup-progress-actions">{children}</div>}

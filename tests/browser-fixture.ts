@@ -194,21 +194,23 @@ export function createBrowserFixture(options: Options, preferRealSocket = false)
                                                       ? [String(command.action)]
                                                       : command.action === 'close'
                                                         ? ['close']
-                                                        : [
-                                                              'scrollintoview',
-                                                              'boundingbox',
-                                                            ].includes(String(command.action))
-                                                          ? [
-                                                              String(command.action),
-                                                              String(command.selector),
-                                                            ]
-                                                          : command.action === 'isenabled'
+                                                        : command.action === 'tab_close'
+                                                          ? ['tab', 'close']
+                                                          : [
+                                                                'scrollintoview',
+                                                                'boundingbox',
+                                                              ].includes(String(command.action))
                                                             ? [
-                                                                'is',
-                                                                'enabled',
+                                                                String(command.action),
                                                                 String(command.selector),
                                                               ]
-                                                            : null;
+                                                            : command.action === 'isenabled'
+                                                              ? [
+                                                                  'is',
+                                                                  'enabled',
+                                                                  String(command.selector),
+                                                                ]
+                                                              : null;
       if (!args) throw new Error('Unsupported synthetic browser action.');
       const result = await run(session.executable, [...session.args, ...args], {
         ...session.options,
@@ -239,6 +241,8 @@ export type DevtoolsModel = {
   frameOf: Record<string, string>;
   values: Map<string, string>;
   evaluate?(expression: string): unknown;
+  callFunction?(declaration: string, args: unknown[]): unknown;
+  text?: string | (() => string);
   masked?: boolean;
   failMasks?: boolean;
   steal?: { after: number; field: string };
@@ -368,6 +372,15 @@ export async function fakeDevtools(model: DevtoolsModel) {
             (frame) => frame.id === message.params.frameId,
           ),
         });
+      if (
+        message.method === 'Runtime.evaluate' &&
+        message.params.throwOnSideEffect &&
+        model.text !== undefined &&
+        String(message.params.expression).includes('innerText')
+      )
+        return reply({
+          result: { value: typeof model.text === 'function' ? model.text() : model.text },
+        });
       if (message.method === 'Runtime.evaluate' && message.params.throwOnSideEffect)
         return reply({ exceptionDetails: { text: 'Side-effect checks need a real browser.' } });
       if (
@@ -377,6 +390,17 @@ export async function fakeDevtools(model: DevtoolsModel) {
         String(message.params.expression).includes("if (!true) return ''")
       )
         return reply({ exceptionDetails: { text: 'Synthetic mask failure.' } });
+      if (message.method === 'Runtime.callFunctionOn' && model.callFunction)
+        return reply({
+          result: {
+            value: model.callFunction(
+              String(message.params.functionDeclaration ?? ''),
+              ((message.params.arguments as Array<{ value?: unknown }> | undefined) ?? []).map(
+                (item) => item.value,
+              ),
+            ),
+          },
+        });
       if (message.method === 'Runtime.evaluate')
         return reply({
           result: {
@@ -448,9 +472,6 @@ function workerComputer() {
       calls.push({ method: 'currentPage' });
       return { origin: 'https://example.com', url: 'https://example.com/login' };
     },
-    bindProfile: async (_id, profileId) => {
-      calls.push({ method: 'bindProfile', input: profileId });
-    },
     hold: async () => {},
     close: async () => {
       calls.push({ method: 'close' });
@@ -520,7 +541,14 @@ export async function createBrowserWorkerFixture(
       },
     });
     void Promise.resolve(launches.length === 1 ? control.beforeFirstBridge : undefined)
-      .then(() => runBrowserBridge({ input: process.stdin, output: process.stdout, socketPath }))
+      .then(() =>
+        runBrowserBridge({
+          input: process.stdin,
+          output: process.stdout,
+          socketPath,
+          multiplex: args.includes('--multiplex'),
+        }),
+      )
       .then((code) => {
         process.stdout.end();
         process.stderr.end();

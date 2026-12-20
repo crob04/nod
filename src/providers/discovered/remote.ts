@@ -5,11 +5,8 @@ import { request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
 import { Readable } from 'node:stream';
 import { isDeepStrictEqual } from 'node:util';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { SSEClientTransport, SseError } from '@modelcontextprotocol/sdk/client/sse.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import type { RequestOptions } from '@modelcontextprotocol/sdk/shared/protocol.js';
-import { McpError } from '@modelcontextprotocol/sdk/types.js';
 import { isPublicAddress, publicUrl } from '../agent-browser/network.ts';
 import type { DiscoveredTool, DiscoveredTransport } from '../../ports/discovered.ts';
 import { appFile, mcpFiles } from '../app-files.ts';
@@ -42,21 +39,29 @@ function compact(result: object) {
     structuredContent?: unknown;
   };
   if (structuredContent === undefined || !Array.isArray(rest.content)) return result;
-  const texts = rest.content.filter(
-    (block): block is { type: 'text'; text: string } =>
-      Boolean(block) && (block as { type?: unknown }).type === 'text',
-  );
-  if (texts.length !== 1) return result;
-  try {
-    if (!isDeepStrictEqual(JSON.parse(texts[0].text), structuredContent)) return result;
-  } catch {
-    return result;
-  }
+  const values =
+    structuredContent && typeof structuredContent === 'object' && !Array.isArray(structuredContent)
+      ? Object.values(structuredContent)
+      : [];
+  const wrapped =
+    values.length === 1 &&
+    typeof values[0] === 'string' &&
+    rest.content.some((block) => block?.type === 'text' && block.text === values[0]);
+  if (wrapped) return rest;
+  const repeats = (block: { type?: unknown; text?: unknown } | null) => {
+    if (block?.type !== 'text' || typeof block.text !== 'string') return false;
+    try {
+      return isDeepStrictEqual(JSON.parse(block.text), structuredContent);
+    } catch {
+      return false;
+    }
+  };
   return {
     ...rest,
-    content: rest.content.map((block) =>
-      block === texts[0] ? { type: 'text', text: JSON.stringify(structuredContent) } : block,
-    ),
+    content: [
+      ...rest.content.filter((block) => !repeats(block)),
+      { type: 'text', text: JSON.stringify(structuredContent) },
+    ],
   };
 }
 
@@ -259,12 +264,45 @@ function release(pool: Map<string, PooledClient>, key: string, entry: PooledClie
   void entry.ready.then((client) => client.close()).catch(() => {});
 }
 
+let mcpSdkPromise:
+  | Promise<{
+      Client: typeof import('@modelcontextprotocol/sdk/client/index.js').Client;
+      SSEClientTransport: typeof import('@modelcontextprotocol/sdk/client/sse.js').SSEClientTransport;
+      SseError: typeof import('@modelcontextprotocol/sdk/client/sse.js').SseError;
+      StreamableHTTPClientTransport: typeof import('@modelcontextprotocol/sdk/client/streamableHttp.js').StreamableHTTPClientTransport;
+      McpError: typeof import('@modelcontextprotocol/sdk/types.js').McpError;
+    }>
+  | undefined;
+
+function loadMcpSdk() {
+  mcpSdkPromise ??= Promise.all([
+    import('@modelcontextprotocol/sdk/client/index.js'),
+    import('@modelcontextprotocol/sdk/client/sse.js'),
+    import('@modelcontextprotocol/sdk/client/streamableHttp.js'),
+    import('@modelcontextprotocol/sdk/types.js'),
+  ])
+    .then(([index, sse, http, types]) => ({
+      Client: index.Client,
+      SSEClientTransport: sse.SSEClientTransport,
+      SseError: sse.SseError,
+      StreamableHTTPClientTransport: http.StreamableHTTPClientTransport,
+      McpError: types.McpError,
+    }))
+    .catch((error) => {
+      mcpSdkPromise = undefined;
+      throw error;
+    });
+  return mcpSdkPromise;
+}
+
 async function connectRemoteMcp(
   endpoint: string,
   headers: Record<string, string>,
   request: typeof safeRemoteFetch,
   dropped: () => void,
 ) {
+  const { Client, SSEClientTransport, SseError, StreamableHTTPClientTransport } =
+    await loadMcpSdk();
   const url = new URL(endpoint);
   const fetch = (input: string | URL | Request, init?: RequestInit) =>
     request(input, { ...init, redirect: 'error' });
@@ -346,7 +384,11 @@ async function withRemoteMcp<T>(
     signal?.throwIfAborted();
     return result;
   } catch (cause) {
-    const perCall = signal?.aborted || (cause instanceof McpError && client?.transport);
+    const mcpError = await loadMcpSdk()
+      .then(({ McpError }) => McpError)
+      .catch(() => undefined);
+    const perCall =
+      signal?.aborted || (mcpError !== undefined && cause instanceof mcpError && client?.transport);
     if (current.active > 1 && perCall) {
       if (pool.get(key) === current) pool.delete(key);
     } else release(pool, key, current);

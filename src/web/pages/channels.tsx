@@ -1,6 +1,6 @@
-import { PageTitle } from '../components/page-title';
 import { useEffect, useId, useRef, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
+import { Collapsible } from '@base-ui/react/collapsible';
 import {
   ArrowLeft,
   ArrowRight,
@@ -12,14 +12,20 @@ import {
   UserRound,
 } from '../components/icons';
 import { IntegrationCard } from '../components/integration-card';
-import { TelegramSetup } from '../components/telegram-setup';
-import { WhatsAppSetup } from '../components/whatsapp-setup';
+import { TelegramLink, TelegramSetup } from '../components/telegram-setup';
+import {
+  WhatsAppSetup,
+  whatsappSetupHeading,
+  type WhatsAppSetupStep,
+} from '../components/whatsapp-setup';
 import type { ChannelProvider, ChannelSetupSummary } from '../../shared/contracts';
 import { telegramState, useChannelSettings } from '../hooks/use-channel-settings';
 import { channelSetupBody, telegramBotUrl } from '../lib/secondary-pages';
+import { formatDateTime } from '../lib/date-format';
+import { Checkbox } from '../components/check-controls';
 import {
+  AlertDialog,
   Button,
-  Checkbox,
   Dialog,
   DialogContent,
   DialogDescription,
@@ -35,7 +41,7 @@ const providers = [
   {
     id: 'telegram' as const,
     name: 'Telegram',
-    description: 'Chat with Nod in Telegram.',
+    description: 'Message Nod in a private chat with your bot.',
   },
   {
     id: 'whatsapp' as const,
@@ -66,28 +72,20 @@ function ExternalLinkText({ href, children }: { href: string; children: React.Re
 }
 
 function TelegramChat({ url }: { url: string }) {
-  const [phone, setPhone] = useState(false);
   const id = useId();
   return (
-    <section className="channel-chat" aria-labelledby={`${id}-title`}>
+    <Collapsible.Root className="channel-chat" render={<section aria-labelledby={`${id}-title`} />}>
       <h3 id={`${id}-title`}>Chat from Telegram</h3>
       <div className="channel-chat-actions">
-        <Button asChild>
-          <a href={url} target="_blank" rel="noopener noreferrer">
-            Open on this computer
-            <ExternalLink size={16} aria-hidden="true" />
-          </a>
+        <Button render={<a href={url} target="_blank" rel="noopener noreferrer" />}>
+          Open on this computer
+          <ExternalLink size={16} aria-hidden="true" />
         </Button>
-        <Button
-          variant="outline"
-          aria-expanded={phone}
-          aria-controls={`${id}-phone`}
-          onClick={() => setPhone((value) => !value)}
-        >
+        <Collapsible.Trigger render={<Button variant="outline" />}>
           Scan on phone
-        </Button>
+        </Collapsible.Trigger>
       </div>
-      <div className="channel-chat-phone" id={`${id}-phone`} hidden={!phone}>
+      <Collapsible.Panel className="channel-chat-phone">
         <div className="channel-chat-qr" data-analytics-private>
           <QRCodeSVG
             value={url}
@@ -99,8 +97,8 @@ function TelegramChat({ url }: { url: string }) {
           />
         </div>
         <p>Scan with your phone camera to open this bot in Telegram.</p>
-      </div>
-    </section>
+      </Collapsible.Panel>
+    </Collapsible.Root>
   );
 }
 
@@ -138,11 +136,7 @@ function ChannelSetupStep({
           supported.
         </p>
         <label className="channel-policy">
-          <Checkbox
-            checked={policy}
-            required
-            onChange={(event) => onPolicy(event.target.checked)}
-          />
+          <Checkbox checked={policy} required onCheckedChange={onPolicy} />
           <span>
             I have checked that my use is allowed under the{' '}
             <ExternalLinkText href="https://www.whatsapp.com/legal/business-solution-terms">
@@ -241,6 +235,7 @@ function ChannelCard({
   onReconnect,
   available,
   error,
+  lastMessageAt,
 }: {
   provider: (typeof providers)[number];
   setup?: ChannelSetupSummary;
@@ -252,6 +247,7 @@ function ChannelCard({
   onReconnect(): void;
   available?: boolean;
   error?: string;
+  lastMessageAt?: string | null;
 }) {
   const comingSoon = 'comingSoon' in provider;
   const needsDelivery = Boolean(
@@ -261,7 +257,7 @@ function ChannelCard({
   );
   const needsPairing = Boolean(
     setup?.enabled &&
-    ((provider.id === 'telegram' && (!setup.allowedUserId || setup.pairingExpiresAt)) ||
+    ((provider.id === 'telegram' && !setup.allowedUserId) ||
       (setup.mode === 'linked' && setup.connectionState !== 'connected')),
   );
   const retrying =
@@ -299,11 +295,17 @@ function ChannelCard({
       logo={<img src={`/logos/${provider.id}.svg`} alt="" width={24} height={24} />}
       description={provider.description}
       detail={
-        error
-          ? `${setup?.managed ? 'Managed by your server. ' : ''}${error}`
-          : setup?.managed
-            ? 'Managed by your server'
-            : undefined
+        [
+          setup?.managed ? 'Managed by your server.' : '',
+          error ||
+            (connected && !needsDelivery && !needsPairing && lastMessageAt !== undefined
+              ? lastMessageAt
+                ? `Last message from you: ${formatDateTime(lastMessageAt)}.`
+                : 'No message from you yet.'
+              : ''),
+        ]
+          .filter(Boolean)
+          .join(' ') || undefined
       }
       badge={
         status && (
@@ -325,11 +327,9 @@ function ChannelCard({
               </Button>
             ) : needsDelivery ? (
               <Dialog>
-                <DialogTrigger asChild>
-                  <Button variant="outline" size="sm" disabled={busy}>
-                    Finish setup
-                    <ArrowRight size={16} />
-                  </Button>
+                <DialogTrigger render={<Button variant="outline" size="sm" disabled={busy} />}>
+                  Finish setup
+                  <ArrowRight size={16} />
                 </DialogTrigger>
                 <DialogContent>
                   <DialogTitle>Finish {provider.name} setup</DialogTitle>
@@ -396,7 +396,7 @@ export function Channels() {
     setPairingUrl,
     load,
     save,
-    telegramAction: telegramRequest,
+    pairingLink,
     remove,
     reconnect,
   } = useChannelSettings({
@@ -407,14 +407,15 @@ export function Channels() {
   const [fields, setFields] = useState<Record<string, string>>({});
   const whatsappCloud = fields.connection === 'cloud';
   const [policy, setPolicy] = useState(false);
-  const [manualId, setManualId] = useState(false);
   const [resuming, setResuming] = useState(false);
+  const [whatsappStep, setWhatsappStep] = useState<WhatsAppSetupStep>('start');
   const [removing, setRemoving] = useState<ChannelProvider | null>(null);
   const [removeError, setRemoveError] = useState('');
   const page = useRef<HTMLDivElement>(null);
   const removeTrigger = useRef<HTMLButtonElement | null>(null);
   const setupTrigger = useRef<HTMLButtonElement | null>(null);
   const manageTitle = useRef<HTMLHeadingElement>(null);
+  const returnToDisconnect = useRef(false);
   const removeProvider = useRef<ChannelProvider | null>(null);
   const channels = providers.map((provider) => {
     const setup = settings?.channels.find((item) => item.provider === provider.id);
@@ -429,6 +430,7 @@ export function Channels() {
       connected: Boolean(setup?.enabled || configured),
       available: live?.available,
       error: live?.error,
+      lastMessageAt: live?.lastMessageAt,
     };
   });
   const telegramSetup = channels[0].setup;
@@ -442,10 +444,8 @@ export function Channels() {
           telegramSetup?.enabled,
           telegramSetup?.webhookStatus,
           telegramSetup?.allowedUserId,
-          telegramSetup?.pairingCandidate?.id,
           telegramWaiting,
           pairingUrl,
-          manualId,
         ].join(':');
   const connected = channels.filter((channel) => channel.connected);
   const available = channels.filter((channel) => !channel.connected);
@@ -456,14 +456,32 @@ export function Channels() {
         ?.focus({ preventScroll: true });
   }, [telegramStage]);
   function close() {
+    returnToDisconnect.current = false;
     setEditing(null);
     setFields({});
     setPolicy(false);
     setStep(0);
     setError('');
     setPairingUrl(null);
-    setManualId(false);
   }
+  useEffect(() => {
+    if (!settings?.ready) return;
+    const openRequested = () => {
+      const url = new URL(window.location.href);
+      if (!url.searchParams.has('connect')) return;
+      const requested = providers.find(({ id }) => id === url.searchParams.get('connect'))?.id;
+      url.searchParams.delete('connect');
+      window.history.replaceState(
+        window.history.state,
+        '',
+        `${url.pathname}${url.search}${url.hash}`,
+      );
+      if (requested) open(requested);
+    };
+    openRequested();
+    window.addEventListener('popstate', openRequested);
+    return () => window.removeEventListener('popstate', openRequested);
+  }, [settings?.ready]);
   function open(provider: ChannelProvider) {
     setupTrigger.current =
       document.activeElement instanceof HTMLButtonElement ? document.activeElement : null;
@@ -487,14 +505,9 @@ export function Channels() {
       else if (result.ok || result.channel?.enabled) setFields({});
     } else if (result.ok) close();
   }
-  async function telegramAction(action: 'pairing' | 'confirm' | 'user', body: object = {}) {
+  async function newTelegramLink() {
     if (busy || !settings?.ready) return;
-    if (!(await telegramRequest(action, body))) return;
-    if (action !== 'pairing') {
-      close();
-      return;
-    }
-    setManualId(false);
+    if (!(await pairingLink('telegram'))) return;
     setFields({});
     setEditing('telegram');
   }
@@ -503,7 +516,6 @@ export function Channels() {
     setupTrigger.current =
       document.activeElement instanceof HTMLButtonElement ? document.activeElement : null;
     setError('');
-    setManualId(false);
     setEditing('telegram');
     setResuming(true);
     try {
@@ -512,8 +524,7 @@ export function Channels() {
       const state = telegramState(
         latest.channels.find((channel) => channel.provider === 'telegram'),
       );
-      if (state.saved && !state.paired && (!state.candidate || !state.waiting))
-        await telegramAction('pairing');
+      if (state.saved && !state.paired && !state.waiting) await newTelegramLink();
     } finally {
       setResuming(false);
     }
@@ -532,6 +543,7 @@ export function Channels() {
     removeTrigger.current =
       document.activeElement instanceof HTMLButtonElement ? document.activeElement : null;
     removeProvider.current = provider;
+    returnToDisconnect.current = true;
     setRemoveError('');
     setRemoving(provider);
   }
@@ -565,7 +577,6 @@ export function Channels() {
   return (
     <div className="content-page secondary-page channels-page" ref={page}>
       <header className="page-heading secondary-heading">
-        <PageTitle path="/channels" />
         <p className="channel-runtime-note">
           Nod must be running to receive messages. If Nod runs on this computer, keep the computer
           awake.
@@ -603,34 +614,30 @@ export function Channels() {
           )}
         </>
       )}
-      <Dialog
+      <AlertDialog
         open={Boolean(removing)}
         onOpenChange={(value) => {
           if (!value && !busy) setRemoving(null);
+        }}
+        onOpenChangeComplete={(open) => {
+          if (open || editing) return;
+          const trigger = removeTrigger.current;
+          if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+          else
+            (
+              document.querySelector<HTMLButtonElement>('[data-channel-disconnect]') ??
+              page.current?.querySelector<HTMLButtonElement>(
+                `[data-connect-channel="${removeProvider.current}"]`,
+              ) ??
+              document.querySelector<HTMLElement>('#workspace')
+            )?.focus({ preventScroll: true });
         }}
       >
         <DialogContent
           className="channel-remove-dialog"
           aria-busy={busy}
-          onOpenAutoFocus={(event) => {
-            event.preventDefault();
-            document
-              .querySelector<HTMLButtonElement>('[data-keep-channel]')
-              ?.focus({ preventScroll: true });
-          }}
-          onCloseAutoFocus={(event) => {
-            event.preventDefault();
-            const trigger = removeTrigger.current;
-            if (trigger?.isConnected) trigger.focus({ preventScroll: true });
-            else
-              (
-                document.querySelector<HTMLButtonElement>('[data-channel-disconnect]') ??
-                page.current?.querySelector<HTMLButtonElement>(
-                  `[data-connect-channel="${removeProvider.current}"]`,
-                ) ??
-                document.querySelector<HTMLElement>('#workspace')
-              )?.focus({ preventScroll: true });
-          }}
+          initialFocus={() => document.querySelector<HTMLButtonElement>('[data-keep-channel]')}
+          finalFocus={false}
         >
           <DialogTitle>Disconnect {removing === 'whatsapp' ? 'WhatsApp' : 'Telegram'}?</DialogTitle>
           <DialogDescription>
@@ -651,35 +658,37 @@ export function Channels() {
             </Button>
           </div>
         </DialogContent>
-      </Dialog>
+      </AlertDialog>
       <Dialog
         open={Boolean(editing) && !removing}
         onOpenChange={(value) => {
           if (!value && !busy && !resuming) close();
+        }}
+        onOpenChangeComplete={(open) => {
+          if (open || removing) return;
+          const trigger = setupTrigger.current;
+          if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+          else
+            (
+              page.current?.querySelector<HTMLElement>(
+                '[data-manage-channel], [data-connect-channel]',
+              ) ?? document.querySelector<HTMLElement>('#workspace')
+            )?.focus({ preventScroll: true });
         }}
       >
         <DialogContent
           className={
             managing ? 'channel-wizard app-manage-dialog channel-manage-dialog' : 'channel-wizard'
           }
-          {...(managing ? { 'aria-describedby': undefined } : {})}
-          onOpenAutoFocus={(event) => {
-            if (!managing) return;
-            event.preventDefault();
-            manageTitle.current?.focus({ preventScroll: true });
+          initialFocus={() => {
+            const back = returnToDisconnect.current;
+            returnToDisconnect.current = false;
+            const disconnect = back
+              ? document.querySelector<HTMLButtonElement>('[data-channel-disconnect]')
+              : null;
+            return disconnect ?? (managing ? manageTitle.current : true);
           }}
-          onCloseAutoFocus={(event) => {
-            event.preventDefault();
-            if (removing) return;
-            const trigger = setupTrigger.current;
-            if (trigger?.isConnected) trigger.focus({ preventScroll: true });
-            else
-              (
-                page.current?.querySelector<HTMLElement>(
-                  '[data-manage-channel], [data-connect-channel]',
-                ) ?? document.querySelector<HTMLElement>('#workspace')
-              )?.focus({ preventScroll: true });
-          }}
+          finalFocus={false}
         >
           {managing ? (
             <>
@@ -740,6 +749,23 @@ export function Channels() {
                   </div>
                 </div>
               )}
+              {editing === 'telegram' &&
+                !telegramSetup?.managed &&
+                (telegramStatus.waiting && pairingUrl ? (
+                  <TelegramLink url={pairingUrl} title="Scan to link another Telegram account">
+                    Open the bot from the account you want to use and press <strong>Start</strong>.
+                    It replaces the current account. The code works for 15 minutes.
+                  </TelegramLink>
+                ) : (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    disabled={busy}
+                    onClick={() => void pairingLink('telegram')}
+                  >
+                    Link another account
+                  </Button>
+                ))}
               {editing === 'telegram' && telegramUrl ? (
                 <TelegramChat key={telegramUrl} url={telegramUrl} />
               ) : editing === 'whatsapp' ? (
@@ -764,27 +790,19 @@ export function Channels() {
                 <img src="/logos/telegram.svg" alt="" width={24} height={24} />
                 {telegramStatus.paired ? 'Telegram' : 'Connect Telegram'}
               </DialogTitle>
-              <DialogDescription>Create a bot, then link your account.</DialogDescription>
+              <DialogDescription>
+                Nod replies only in your private chat with the bot, not in groups.
+              </DialogDescription>
               <TelegramSetup
                 setup={telegramSetup}
                 pairingUrl={pairingUrl}
-                manual={manualId}
                 fields={fields}
                 busy={busy || resuming}
                 error={error || loadError}
                 unavailable={!settings?.ready}
                 onField={(name, value) => setFields((current) => ({ ...current, [name]: value }))}
                 onVerify={(event) => void submit(event)}
-                onConfirm={() => void telegramAction('confirm')}
-                onNewLink={() => void telegramAction('pairing')}
-                onManual={(value) => {
-                  setError('');
-                  setManualId(value);
-                }}
-                onSaveId={(event) => {
-                  event.preventDefault();
-                  void telegramAction('user', { allowedUserId: fields.allowedUserId?.trim() });
-                }}
+                onNewLink={() => void newTelegramLink()}
               />
               <div className="channel-wizard-actions">
                 {telegramSetup?.enabled && (
@@ -813,12 +831,10 @@ export function Channels() {
             <>
               <DialogTitle className="channel-wizard-title">
                 <img src="/logos/whatsapp.svg" alt="" width={24} height={24} />
-                {selected?.setup?.connectionState === 'connected' ? 'WhatsApp' : 'Connect WhatsApp'}
+                {whatsappSetupHeading[whatsappStep].title}
               </DialogTitle>
               <DialogDescription>
-                {selected?.setup?.connectionState === 'connected'
-                  ? 'Keep Nod running to receive messages.'
-                  : 'Link an account with a QR code.'}
+                {whatsappSetupHeading[whatsappStep].description}
               </DialogDescription>
               <WhatsAppSetup
                 setup={channels.find((item) => item.provider.id === 'whatsapp')?.setup}
@@ -836,6 +852,11 @@ export function Channels() {
                   setStep(0);
                 }}
                 onDone={close}
+                onPhone={selected?.setup?.managed ? undefined : () => pairingLink('whatsapp')}
+                onStep={setWhatsappStep}
+                lastMessageAt={
+                  channels.find((item) => item.provider.id === 'whatsapp')?.lastMessageAt
+                }
               />
             </>
           ) : (
