@@ -2,7 +2,7 @@ name: nod-server
 
 services:
   server:
-    image: registry.gitlab.crmediaserver.com/crob04/coolify-runtime-images/nod-server@sha256:ac02ab1916146d23a655667d29acc30f27c0099b88e9245e68b2a768c89ac5b0
+    image: registry.gitlab.crmediaserver.com/crob04/coolify-runtime-images/nod-server@sha256:9b5e8759418fdda829874089505fdb8a95e07afdafd142ce318dd2bd0b0a9ef9
     restart: unless-stopped
     init: true
     environment:
@@ -79,7 +79,7 @@ services:
       retries: 30
 
   runtime:
-    image: registry.gitlab.crmediaserver.com/crob04/coolify-runtime-images/nod-runtime@sha256:df225c3350081c00c8626a0d7a2e500b8dba9329db07a11b51f90eb8cd9eda66
+    image: registry.gitlab.crmediaserver.com/crob04/coolify-runtime-images/nod-runtime@sha256:3c3e2641a8bc9b02f89cd2c62201044536e6ed5fb95505a5c97f46933df5fd8d
     restart: unless-stopped
     init: true
     command: ['node', '/app/docker-proxy.mjs']
@@ -110,7 +110,7 @@ services:
       start_period: 30s
 
   browser:
-    image: registry.gitlab.crmediaserver.com/crob04/coolify-runtime-images/nod-browser@sha256:f1aec8dca249c0f02f49f26ac4e1ecdf24ad383e6917d61626f9998d400aadd1
+    image: registry.gitlab.crmediaserver.com/crob04/coolify-runtime-images/nod-browser@sha256:bb9acb85b0b63598451fe70dc498d2ae3d5b88ad3d84726face71bd1139455a6
     container_name: nod-browser-nod-server
     hostname: nod-browser
     restart: unless-stopped
@@ -140,7 +140,7 @@ services:
       retries: 30
 
   workspace:
-    image: registry.gitlab.crmediaserver.com/crob04/coolify-runtime-images/nod-workspace@sha256:9670b00eb08e75862bd1e9086d9f136839c5995c7d33762ef240dfa35e549482
+    image: registry.gitlab.crmediaserver.com/crob04/coolify-runtime-images/nod-workspace@sha256:c1a1a703c0d51b97e292f2cc5f1656fa3ab211d9ef164138e91044e240601b43
     container_name: nod-workspace-nod-server
     restart: unless-stopped
     init: true
@@ -164,7 +164,7 @@ services:
       retries: 3
 
   workspace-network:
-    image: registry.gitlab.crmediaserver.com/crob04/coolify-runtime-images/nod-workspace@sha256:9670b00eb08e75862bd1e9086d9f136839c5995c7d33762ef240dfa35e549482
+    image: registry.gitlab.crmediaserver.com/crob04/coolify-runtime-images/nod-workspace@sha256:c1a1a703c0d51b97e292f2cc5f1656fa3ab211d9ef164138e91044e240601b43
     dns: [1.1.1.1, 8.8.8.8]
     user: root
     restart: unless-stopped
